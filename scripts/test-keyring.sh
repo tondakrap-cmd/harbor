@@ -11,7 +11,7 @@ cargo build --locked -p harbor-core --tests >/dev/null 2>&1 || true
 home=$(mktemp -d)
 # HARBOR_TEST_HOST_DB_PORT passes through only when set; the database part is optional.
 trap 'rm -rf "$home"' EXIT
-HOME="$home" XDG_DATA_HOME="$home/.local/share" XDG_RUNTIME_DIR="$home/run" \
+HOME="$home" XDG_CONFIG_HOME="$home/.config" XDG_DATA_HOME="$home/.local/share" XDG_RUNTIME_DIR="$home/run" \
 HARBOR_KEYRING_TEST=isolated \
   dbus-run-session -- bash -c '
     mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"

@@ -2,11 +2,13 @@
 """Collect license texts/notices of each client's resolved dependency closure."""
 import json
 import pathlib
+import sys
 import shutil
 import subprocess
 
 root = pathlib.Path(__file__).resolve().parents[1]
-metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--offline", "--format-version", "1", "--filter-platform", "x86_64-unknown-linux-gnu"], cwd=root))
+platform = sys.argv[1] if len(sys.argv) > 1 else "x86_64-unknown-linux-gnu"
+metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--offline", "--format-version", "1", "--filter-platform", platform], cwd=root))
 packages = {p["id"]: p for p in metadata["packages"]}
 nodes = {n["id"]: n for n in metadata["resolve"]["nodes"]}
 for binary, crate in [("harbor", "harbor-desktop"), ("harbor-tui", "harbor-tui")]:

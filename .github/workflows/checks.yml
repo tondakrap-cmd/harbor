@@ -21,3 +21,32 @@ jobs:
         run: CARGO_HOME="$HOME/.cargo" bash scripts/package.sh
       - name: Check extracted DEBs and upgrade fixture (no installation)
         run: bash scripts/test-deb.sh
+
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v5
+      - name: Pinned Rust
+        run: rustup toolchain install 1.88.0 --profile minimal --component rustfmt --component clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - name: Fetch and verify WiX
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip -OutFile target/wix.zip
+          if ((Get-FileHash target/wix.zip).Hash -ne '6AC824E1642D6F7277D0ED7EA09411A508F6116BA6FAE0AA5F2C7DAA2FF43D31') { throw 'WiX checksum mismatch' }
+          Expand-Archive target/wix.zip target/wix
+      - name: Build, extract and check the Windows x64 ZIP and MSI
+        run: |
+          python scripts/package-windows.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:HARBOR_TEST_MSI = (Get-Item dist/harbor-*-windows-x64.msi).FullName
+          cargo test --locked -p harbor-core --lib windows_msi_metadata -- --ignored
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harbor-windows-x64
+          path: |
+            dist/harbor-*-windows-x64.*
+            dist/SHA256SUMS
+          if-no-files-found: error

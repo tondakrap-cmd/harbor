@@ -178,7 +178,7 @@ const MENU: &[(&str, Action)] = &[
     ("Služba: spustit", Action::ServiceStart),
     ("Služba: restartovat…", Action::ServiceRestart),
     ("Služba: zastavit…", Action::ServiceStop),
-    ("Log: journal / error log", Action::LogsSource),
+    ("Log: události / error log", Action::LogsSource),
     ("Log: vše / varování a chyby / chyby", Action::LogsLevel),
     ("Konfigurace: odebrat volbu Harboru…", Action::ConfigRemove),
     ("Proměnná: uložit do konfigurace…", Action::VariableToConfig),
@@ -628,6 +628,8 @@ impl Confirmation {
         {
             let same = snapshot.processes.iter().any(|p| {
                 p.id == target.id
+                    && p.id != snapshot.source
+                    && p.command != "Harbor"
                     && p.id != 0
                     && p.user == target.user
                     && p.host == target.host
@@ -649,11 +651,13 @@ impl Confirmation {
     }
     /// Server changes and restores return to their suspended form when cancelled.
     fn returns_to_form(&self) -> bool {
+        if matches!(self.action, Pending::Unschedule(_)) {
+            return false;
+        }
         !matches!(
             self.action,
             Pending::DeleteProfile { .. }
                 | Pending::DeleteBackup(_)
-                | Pending::Unschedule(_)
                 | Pending::Service(..)
                 | Pending::Update(_)
         )
@@ -917,8 +921,14 @@ impl App {
         if self.page == BACKUPS {
             self.remember_selection();
         }
-        self.backups = list_backups(&self.settings.backup_dir());
-        self.schedules = schedule::list();
+        self.backups = try_list_backups(&self.settings.backup_dir()).unwrap_or_else(|e| {
+            self.say(e.to_string());
+            Vec::new()
+        });
+        self.schedules = schedule::try_list().unwrap_or_else(|e| {
+            self.say(e.to_string());
+            Vec::new()
+        });
         self.backups_loaded = true;
         if self.page == BACKUPS {
             self.reconcile_selection();
@@ -952,9 +962,10 @@ impl App {
             } else if self.session.host_config.is_none() {
                 self.session.host_request(HostRequest::ReadConfig);
             } else if self.session.host_logs.is_none() {
-                let file = snapshot
-                    .map(|s| s.log_error.clone())
-                    .filter(|f| f.starts_with('/') && self.log_from_file);
+                let file = snapshot.map(|s| s.log_error.clone()).filter(|f| {
+                    (f.starts_with('/') || std::path::Path::new(f).is_absolute())
+                        && self.log_from_file
+                });
                 self.session.host_request(HostRequest::Logs {
                     source: file.map(LogSource::File).unwrap_or(LogSource::Journal),
                     lines: 500,
@@ -1024,7 +1035,12 @@ impl App {
             }
             None if self.session.host.is_some() => lines.push("Zjišťuji stav služby…".into()),
             None => lines.push(
-                "Profil nemá přístup k serveru: F3 → profil → Přístup LOCAL nebo SSH.".into(),
+                if cfg!(windows) {
+                    "F3 → profil → LOCAL pro Windows, SSH pro Linux."
+                } else {
+                    "Profil nemá přístup k serveru: F3 → profil → Přístup LOCAL nebo SSH."
+                }
+                .into(),
             ),
         }
         if let Some(config) = &self.session.host_config {
@@ -1043,7 +1059,7 @@ impl App {
             if self.log_from_file {
                 "error log"
             } else {
-                "journal"
+                "události"
             },
             ["vše", "varování a chyby", "jen chyby"][self.log_level as usize % 3]
         ));
@@ -1952,10 +1968,13 @@ impl App {
                                 .lines()
                                 .chain(timer.lines())
                                 .filter(|l| {
-                                    l.starts_with("ExecStart") || l.starts_with("OnCalendar")
+                                    cfg!(windows)
+                                        || l.starts_with("ExecStart")
+                                        || l.starts_with("OnCalendar")
                                 })
                                 .map(|l| format!("  {}", safe_text(l))),
                         );
+                        #[cfg(unix)]
                         lines.push(format!("Soubory: {}", schedule::unit_dir().display()));
                     }
                     Err(error) => lines.push(format!("NELZE: {error}")),
@@ -2327,11 +2346,12 @@ impl App {
                 .iter()
                 .map(|p| {
                     format!(
-                        "#{:<7} {:>5}s {:<8} {:<13} {:<12} {}",
+                        "#{:<7} {:>5}s {:<8} {:<13} {:<20} {:<12} {}",
                         p.id,
                         p.seconds,
                         safe_text(&p.command),
                         clip(&safe_text(&p.user), 13),
+                        clip(&safe_text(&p.host), 20),
                         clip(&safe_text(&p.database), 12),
                         safe_text(&p.query)
                     )
@@ -2532,6 +2552,9 @@ impl App {
                     workbench::endpoint(pr),pr.security_label(), if pr.read_only {"JEN ČTENÍ"} else {"ČTENÍ/ZÁPIS"},
                     match &pr.host.access { HostAccess::None => "vypnutá".into(),HostAccess::Local=>"místní".into(),
                         HostAccess::Ssh{target,port}=>format!("SSH {}:{port}",safe_text(target))}),
+                #[cfg(windows)]
+                None => "Enter → nový profil  •  :demo → vyzkoušet simulaci\nTCP s ověřením TLS. Pro dohled zvolte Jen pro čtení.".into(),
+                #[cfg(unix)]
                 None => "Enter → nový profil  •  :demo → vyzkoušet simulaci\nTCP s ověřením TLS nebo místní Unix socket.\nPřístup SSH k hostiteli je volitelný. Pro dohled zvolte Jen pro čtení.".into(),
             },
             HEALTH => match self.findings().get(self.selected) {
@@ -2602,9 +2625,11 @@ impl App {
             }
         }
         lines.push(format!("Adresář: {}", self.settings.backup_dir().display()));
-        for installed in &self.schedules {
+        for (index, installed) in self.schedules.iter().enumerate() {
             lines.push(format!(
-                "Plán {} • {} • {}",
+                "Plán {} • {} • {} • {} • {}",
+                index + 1,
+                safe_text(&installed.description),
                 safe_text(&installed.name),
                 safe_text(&installed.calendar),
                 match installed.active {
@@ -2772,14 +2797,18 @@ impl App {
                 "Zámky • čekání: {} • ! blokátor",
                 self.session.locks.as_ref().map_or(0, |r| r.waits.len())
             ),
-            PROCESSES => if self.long {
-                "dlouhé ≥30 s"
-            } else if self.ui.active_only {
-                "jen aktivní"
-            } else {
-                "všechny relace"
-            }
-            .into(),
+            PROCESSES => format!(
+                "{} na serveru · {} zobrazeno · {}",
+                self.session.snapshot.as_ref().map_or(0, |s| s.connections),
+                self.processes().len(),
+                if self.long {
+                    "dlouhé ≥30 s"
+                } else if self.ui.active_only {
+                    "jen aktivní"
+                } else {
+                    "včetně Harboru"
+                }
+            ),
             HEALTH => self
                 .session
                 .health
@@ -2801,7 +2830,7 @@ impl App {
                 if self.log_from_file {
                     "error log"
                 } else {
-                    "journal"
+                    "události"
                 },
                 ["vše", "varování a chyby", "chyby"][self.log_level as usize]
             ),
@@ -2997,7 +3026,12 @@ impl App {
             if self.updates.offer().is_some_and(UpdateOffer::can_install) {
                 "Nainstalovat novější vydání… (vyžaduje potvrzení)".into()
             } else if self.updates.offer().is_some() {
-                "Pro tento systém není k dispozici balíček DEB ani RPM.".into()
+                if cfg!(windows) {
+                    "Chybí MSI pro Windows x64 nebo SHA256SUMS."
+                } else {
+                    "Pro tento systém není k dispozici balíček DEB ani RPM."
+                }
+                .into()
             } else {
                 "Instalace až po kontrole a potvrzení.".into()
             },
@@ -3749,6 +3783,9 @@ impl App {
                 self.run(Action::Page(PROCESSES));
             }
             Action::KillConnection => match self.process_target() {
+                Some(target) if target.command == "Harbor" => {
+                    self.say("Vlastní monitorovací spojení nelze ukončit.")
+                }
                 Some(target) => {
                     self.confirm =
                         Some(Confirmation::new(Pending::Server(Change::KillConnection {
@@ -3895,7 +3932,10 @@ impl App {
                     .and_then(|c| c.result())
                     .is_some_and(|r| r.is_ok())
                 {
-                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+                    let home = std::env::home_dir()
+                        .unwrap_or_default()
+                        .display()
+                        .to_string();
                     let stamp: String = utc_timestamp(std::time::SystemTime::now())
                         .chars()
                         .filter(|c| c.is_ascii_digit())
@@ -3948,7 +3988,10 @@ impl App {
                     .and_then(|c| c.result())
                     .is_some_and(|r| r.is_ok())
                 {
-                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+                    let home = std::env::home_dir()
+                        .unwrap_or_default()
+                        .display()
+                        .to_string();
                     let stamp: String = utc_timestamp(std::time::SystemTime::now())
                         .chars()
                         .filter(|c| c.is_ascii_digit())
@@ -4133,17 +4176,11 @@ impl App {
                 self.dialog = dialog(
                     Kind::Schedule,
                     vec![
-                        Field::new(
-                            "Kdy (systemd: daily, *-*-* 02:30, Mon..Fri 22:00)",
-                            "*-*-* 02:30",
-                        ),
+                        Field::new(schedule::TIME_LABEL, schedule::DEFAULT_TIME),
                         Field::new("Uchovávat záloh", "7"),
                         Field::new("Databáze (prázdné = všechny uživatelské)", ""),
                         Field::new("Adresář", &self.settings.backup_dir().display().to_string()),
-                        Field::new(
-                            "Soubor s heslem serveru (chmod 600; prázdné = bez hesla)",
-                            "",
-                        ),
+                        Field::new(schedule::PASSWORD_LABEL, ""),
                         Field::new("Soubor s heslem šifrování (volitelné)", ""),
                     ],
                 );
@@ -4152,8 +4189,10 @@ impl App {
                 let first = self.schedules.first().map(|s| s.name.clone());
                 match first {
                     Some(name) => {
-                        self.dialog =
-                            dialog(Kind::Unschedule, vec![Field::new("Název plánu", &name)])
+                        self.dialog = dialog(
+                            Kind::Unschedule,
+                            vec![Field::new("Název nebo číslo plánu", &name)],
+                        )
                     }
                     None => self.say("Žádný plán zálohy není nastaven."),
                 }
@@ -4227,7 +4266,7 @@ impl App {
                     if offer.can_install() {
                         self.confirm = Some(Confirmation::new(Pending::Update(offer)));
                     } else {
-                        self.say("Pro tento systém není k dispozici balíček DEB ani RPM.");
+                        self.say(offer.summary());
                     }
                 } else {
                     self.say("Nejdřív zkontrolujte aktualizace.");
@@ -4256,7 +4295,14 @@ impl App {
                 Field::new("Port", &port),
                 Field::new("Uživatel", &profile.user),
                 Field::password(),
-                Field::new("Unix socket (prázdné = TCP)", &socket),
+                Field::new(
+                    if cfg!(windows) {
+                        "Unix socket (ve Windows ponechte prázdné)"
+                    } else {
+                        "Unix socket (prázdné = TCP)"
+                    },
+                    &socket,
+                ),
                 Field::new("CA soubor (volitelné)", profile.ca.as_deref().unwrap_or("")),
                 Field::new(
                     "TLS: VERIFY / INSECURE_TEST_ONLY",
@@ -4267,7 +4313,11 @@ impl App {
                     },
                 ),
                 Field::new(
-                    "Přístup k serveru: NONE / LOCAL / SSH",
+                    if cfg!(windows) {
+                        "Přístup: NONE / LOCAL (Windows) / SSH (Linux)"
+                    } else {
+                        "Přístup k serveru: NONE / LOCAL / SSH"
+                    },
                     match profile.host.access {
                         HostAccess::None => "NONE",
                         HostAccess::Local => "LOCAL",
@@ -4277,16 +4327,20 @@ impl App {
                 Field::new("SSH cíl (uživatel@hostitel)", &ssh_target),
                 Field::new("SSH port", &ssh_port),
                 Field::new(
-                    "Práva správce: SUDO / PKEXEC / NONE",
+                    if cfg!(windows) {
+                        "Práva: NONE (Windows) / SUDO (SSH)"
+                    } else {
+                        "Práva správce: SUDO / PKEXEC / NONE"
+                    },
                     match profile.host.elevation {
                         Elevation::Sudo => "SUDO",
                         Elevation::Pkexec => "PKEXEC",
                         Elevation::None => "NONE",
                     },
                 ),
-                Field::new("Služba systemd", &profile.host.service),
+                Field::new("Název služby", &profile.host.service),
                 Field::new(
-                    "Adresář konfigurace (prázdné = najít)",
+                    "Adresář konfigurace (!includedir)",
                     &profile.host.config_dir,
                 ),
                 Field::new(
@@ -4585,7 +4639,9 @@ impl App {
                         d.fields[15].value = Zeroizing::new("ANO".into());
                         d.fields[15].cursor = None;
                     }
+                    let previous = profile.id.clone();
                     let id = self.try_save(|s| s.upsert_profile(profile))?;
+                    let changed_login = !previous.is_empty() && previous != id;
                     // A second save of the same form updates this profile, not a new one.
                     d.kind = Kind::Profile(Some(id));
                     match failed {
@@ -4593,6 +4649,7 @@ impl App {
                             "Profil uložen, ale uložené heslo se nepodařilo odstranit: {error}. \
                              Zapamatování zůstává zapnuté; zkuste to znovu po odemknutí úložiště."
                         )),
+                        None if changed_login => self.say("Přihlášení se změnilo. Zadejte nové heslo a zkontrolujte plány záloh. Původní heslo lze odstranit přes F10."),
                         None => self.say("Profil uložen. Heslo není součástí konfigurace."),
                     }
                     return Ok(Outcome::Keep);
@@ -4781,7 +4838,7 @@ impl App {
                     password_file: file(v(4)),
                     encryption_file: file(v(5)),
                 };
-                schedule::render_units(&plan, std::path::Path::new("/x"))?;
+                schedule::render_units(&plan, &schedule::current_binary()?)?;
                 self.confirm = Some(Confirmation::new(Pending::Schedule(plan)));
                 return Ok(Outcome::Suspend);
             }
@@ -4842,14 +4899,9 @@ impl App {
                     .and_then(|r| r.ok())
                     .ok_or_else(|| Error::Validation("Žádný výsledek k uložení.".into()))?;
                 use std::io::Write;
-                use std::os::unix::fs::OpenOptionsExt;
                 let path = v(0);
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&path)
-                    .map_err(|e| Error::File(format!("{path}: {e}")))?;
+                let mut file =
+                    create_private_file(&path).map_err(|e| Error::File(format!("{path}: {e}")))?;
                 file.write_all(result.csv().as_bytes())
                     .map_err(|e| Error::File(format!("{path}: {e}")))?;
                 self.say(format!("Uloženo do {path}."));
@@ -4864,14 +4916,9 @@ impl App {
                     .and_then(|r| r.ok())
                     .ok_or_else(|| Error::Validation("Žádný výsledek k uložení.".into()))?;
                 use std::io::Write;
-                use std::os::unix::fs::OpenOptionsExt;
                 let path = v(0);
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&path)
-                    .map_err(|e| Error::File(format!("{path}: {e}")))?;
+                let mut file =
+                    create_private_file(&path).map_err(|e| Error::File(format!("{path}: {e}")))?;
                 file.write_all(result.csv().as_bytes())
                     .map_err(|e| Error::File(format!("{path}: {e}")))?;
                 self.say(format!("Uloženo do {path}."));
@@ -4900,7 +4947,18 @@ impl App {
                 return Ok(Outcome::Suspend);
             }
             Kind::Unschedule => {
-                self.confirm = Some(Confirmation::new(Pending::Unschedule(v(0))));
+                let value = v(0);
+                let name = if let Ok(number) = value.parse::<usize>() {
+                    number
+                        .checked_sub(1)
+                        .and_then(|idx| self.schedules.get(idx))
+                        .ok_or_else(|| Error::Validation("Neplatné číslo plánu.".into()))?
+                        .name
+                        .clone()
+                } else {
+                    value
+                };
+                self.confirm = Some(Confirmation::new(Pending::Unschedule(name)));
                 return Ok(Outcome::Close);
             }
         };

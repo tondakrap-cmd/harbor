@@ -70,7 +70,7 @@ pub fn root_blockers(waits: &[LockWait]) -> Vec<u64> {
 
 // ---------------------------------------------------------------- statements
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StatementStat {
     /// Normalized statement (literals replaced by ?).
     pub query: String,

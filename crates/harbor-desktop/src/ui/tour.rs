@@ -269,6 +269,7 @@ impl Tour {
                     a.backup_form_open = true;
                 }),
             ));
+            #[cfg(unix)]
             steps.push((
                 format!("{}-6c-plan", t.key()),
                 Box::new(move |a| {
@@ -281,6 +282,7 @@ impl Tour {
                 format!("{}-7-pripojeni", t.key()),
                 Box::new(move |a| {
                     a.schedule_open = false;
+                    a.backup_form_open = false;
                     set(a, CONNECTION)
                 }),
             ));

@@ -10,7 +10,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_HOME="${CARGO_HOME:-$PWD/.build-tools/cargo}"
 export CARGO_TARGET_DIR="$PWD/target"
 test -f Cargo.lock
-command -v rg >/dev/null
+command -v grep >/dev/null
 release=$(python3 scripts/build-info.py --release)
 version=${release%-*}
 revision=${release##*-}
@@ -19,7 +19,7 @@ for package in harbor harbor-tui; do
   [[ $("target/release/$package" --version) == "$package $version" ]]
 done
 tree=$(cargo tree --locked --offline -p harbor-tui --prefix none)
-if rg '^(eframe|egui|winit|glutin|wayland-client|x11-dl) ' <<< "$tree"; then
+if grep -E '^(eframe|egui|winit|glutin|wayland-client|x11-dl) ' <<< "$tree"; then
   echo 'Unexpected desktop dependency in TUI' >&2; exit 1
 fi
 python3 scripts/licenses.py

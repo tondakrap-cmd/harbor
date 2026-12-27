@@ -33,7 +33,7 @@ fn run() -> io::Result<()> {
         return Ok(());
     }
     if args.iter().any(|a| a == "--help") {
-        println!("harbor-tui [--demo] [--ascii] [--colors=16|mono|truecolor]\nF1 nebo ? nápověda • : hledat akci • / filtr • F2 SQL • F3 profily • F5 obnovit\nF10, F9 nebo Alt+M nabídka • Ctrl+C konec • minimálně 56 × 16\nBez --demo se aplikace nepřipojí automaticky k žádnému serveru.\n\n{}", harbor_core::cli::USAGE);
+        println!("harbor-tui [--demo] [--ascii] [--colors=16|mono|truecolor]\nF1 nebo ? nápověda • : hledat akci • / filtr • F2 SQL • F3 profily • F5 obnovit\nF10, F9 nebo Alt+M nabídka • Ctrl+C konec • minimálně 56 × 16\nBez --demo se aplikace nepřipojí automaticky k žádnému serveru.\n\n{}\n{}", harbor_core::cli::USAGE, harbor_core::cli::PLATFORM_HELP);
         return Ok(());
     }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -42,6 +42,7 @@ fn run() -> io::Result<()> {
         ));
     }
     let stop = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
     for signal in [
         signal_hook::consts::SIGINT,
         signal_hook::consts::SIGTERM,

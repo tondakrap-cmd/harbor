@@ -482,7 +482,7 @@ impl Harbor {
             ask: None,
             ask_text: String::new(),
             schedules: Vec::new(),
-            schedule_calendar: "*-*-* 02:30".into(),
+            schedule_calendar: schedule::DEFAULT_TIME.into(),
             schedule_keep: 7,
             schedule_password_file: String::new(),
             schedule_encryption_file: String::new(),
@@ -740,6 +740,9 @@ impl Harbor {
             self.profile.remember_password = true;
         }
         if let Some(id) = self.try_save(move |s| s.upsert_profile(profile)) {
+            if !self.profile.id.is_empty() && self.profile.id != id {
+                self.message = "Přihlášení se změnilo. Zadejte nové heslo a zkontrolujte plány záloh. Původní heslo lze odstranit přes Dokončit odstranění hesel.".into();
+            }
             self.profile.id = id;
             if let Some(error) = failed {
                 self.message = format!(
@@ -1022,6 +1025,7 @@ impl Harbor {
         ui.horizontal_wrapped(|ui| {
             ui.label("Přenos");
             ui.selectable_value(&mut self.unix, false, "TCP / IP");
+            #[cfg(unix)]
             ui.selectable_value(&mut self.unix, true, "Lokální Unix socket");
         });
         if self.unix {
@@ -1173,39 +1177,48 @@ impl Harbor {
             _ => HostAccess::None,
         };
         if kind != 0 {
-            ui.label("Práva správce:");
-            ui.horizontal_wrapped(|ui| {
-                ui.radio_value(
-                    &mut host.elevation,
-                    Elevation::Sudo,
-                    Elevation::Sudo.label(),
-                );
-                if kind == 1 {
+            if cfg!(windows) && kind == 1 {
+                host.elevation = Elevation::None;
+                ui.label("Windows používá oprávnění přihlášeného uživatele ke službě a souborům. Pro trvalé volby nastavte v my.ini direktivu !includedir.");
+            } else {
+                if kind == 2 && host.elevation == Elevation::Pkexec {
+                    host.elevation = Elevation::None;
+                }
+                ui.label("Práva správce:");
+                ui.horizontal_wrapped(|ui| {
                     ui.radio_value(
                         &mut host.elevation,
-                        Elevation::Pkexec,
-                        Elevation::Pkexec.label(),
+                        Elevation::Sudo,
+                        Elevation::Sudo.label(),
                     );
-                }
-                ui.radio_value(
-                    &mut host.elevation,
-                    Elevation::None,
-                    Elevation::None.label(),
-                );
-            });
-            field(ui, "Služba systemd", &mut host.service, false);
+                    if kind == 1 {
+                        ui.radio_value(
+                            &mut host.elevation,
+                            Elevation::Pkexec,
+                            Elevation::Pkexec.label(),
+                        );
+                    }
+                    ui.radio_value(
+                        &mut host.elevation,
+                        Elevation::None,
+                        Elevation::None.label(),
+                    );
+                });
+            }
+            field(ui, "Název služby", &mut host.service, false);
             field(
                 ui,
-                "Adresář konfigurace (prázdné = najít automaticky)",
+                if cfg!(windows) && kind == 1 {
+                    "Adresář konfigurace uvedený v !includedir"
+                } else {
+                    "Adresář konfigurace (prázdné = najít automaticky)"
+                },
                 &mut host.config_dir,
                 false,
             );
-            egui::CollapsingHeader::new("Pravidlo sudo pro správce serveru")
-                .id_salt("sudoers")
-                .show(ui, |ui| {
-                    ui.label("Do /etc/sudoers.d/harbor (visudo -f) na serveru vložte, s vaším uživatelem:");
-                    ui.monospace(SUDOERS_EXAMPLE);
-                });
+            if host.elevation == Elevation::Sudo {
+                ui.label("Harbor používá sudo -n. Se správcem serveru omezte oprávnění na konkrétní službu, příkazy a jejich argumenty. Nepovolujte obecné kopírování, zápis ani mazání souborů jako root.");
+            }
         }
     }
     fn databases(&mut self, ui: &mut egui::Ui, p: Palette) {
@@ -1864,7 +1877,7 @@ impl Harbor {
             .map(|s| {
                 s.processes
                     .iter()
-                    .filter(|p| self.process_visible(p) && p.id != s.source)
+                    .filter(|p| self.process_visible(p))
                     .cloned()
                     .collect()
             })
@@ -1878,40 +1891,44 @@ impl Harbor {
                     ui.set_min_size(ui.available_size());
                     ui.label(
                         RichText::new(format!(
-                            "Spojení: {}  ·  bez monitoru Harbor  ·  nejdelší dotazy první",
-                            processes.len()
+                            "Spojení na serveru: {}  ·  zobrazeno: {}{}",
+                            app.session.snapshot.as_ref().map_or(0, |s| s.connections),
+                            processes.len(),
+                            if processes.iter().any(|x|x.command=="Harbor") {"  ·  včetně monitoru Harbor"} else {""}
                         ))
                         .color(p.muted),
                     );
                     let selected = processes
                         .iter()
                         .position(|x| app.selected_process.as_ref().map(|s| s.id) == Some(x.id));
+                    // On narrower panes keep the client address readable. The
+                    // selected connection's detail always includes DB and state.
+                    let compact = ui.available_width() < 710.0;
+                    let (headers, widths): (&[&str], &[Option<f32>]) = if compact {
+                        (&["ID", "UŽIVATEL", "KLIENT", "ČAS", "PŘÍKAZ"],
+                         &[Some(48.), Some(118.), None, Some(52.), Some(68.)])
+                    } else {
+                        (&["ID", "UŽIVATEL", "KLIENT", "DATABÁZE", "ČAS", "PŘÍKAZ", "STAV"],
+                         &[Some(54.), Some(120.), Some(154.), Some(96.), Some(52.), Some(68.), None])
+                    };
                     if let Some(i) = data_table(
-                        ui,
-                        "processes",
-                        &["ID", "UŽIVATEL", "DATABÁZE", "ČAS", "PŘÍKAZ", "STAV"],
-                        &[
-                            Some(64.0),
-                            Some(120.0),
-                            Some(110.0),
-                            Some(60.0),
-                            Some(80.0),
-                            None,
-                        ],
+                        ui, "processes", headers, widths,
                         processes.len(),
                         selected,
                         None,
                         |ui, row, col| {
                             let x = &processes[row];
+                            let col = if compact && col >= 3 { col + 1 } else { col };
                             match col {
                                 0 => cell(ui, &x.id.to_string()),
                                 1 => cell(ui, &x.user),
-                                2 => cell(ui, &x.database),
-                                3 if x.long_query() => {
+                                2 => cell(ui, &x.host),
+                                3 => cell(ui, &x.database),
+                                4 if x.long_query() => {
                                     ui.label(emphasis(format!("{} s", x.seconds)).color(p.warn));
                                 }
-                                3 => cell(ui, &format!("{} s", x.seconds)),
-                                4 => cell(ui, &x.command),
+                                4 => cell(ui, &format!("{} s", x.seconds)),
+                                5 => cell(ui, &x.command),
                                 _ => cell(ui, &x.state),
                             }
                         },
@@ -1948,6 +1965,10 @@ impl Harbor {
                     "process_detail",
                     |app, ui| {
                         ui.heading(format!("Spojení #{}", process.id));
+                        if process.command == "Harbor" {
+                            ui.label("Toto spojení slouží k monitorování serveru.");
+                            return;
+                        }
                         if ui
                             .add_enabled(
                                 app.can_write() && process.running_query() && process.query_id != 0,
@@ -2342,7 +2363,7 @@ impl Harbor {
             .snapshot
             .as_ref()
             .map(|s| s.log_error.clone())
-            .filter(|f| f.starts_with('/'));
+            .filter(|f| f.starts_with('/') || std::path::Path::new(f).is_absolute());
         match file {
             Some(file) if self.log_from_file => LogSource::File(file),
             _ => LogSource::Journal,
@@ -2363,8 +2384,12 @@ impl Harbor {
             panel_frame(p).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.heading("Přístup k serveru není nastavený");
+                #[cfg(windows)]
+                ui.label("V profilu zvolte místní správu služby Windows nebo SSH s klíčem pro Linux.");
+                #[cfg(unix)]
                 ui.label("Pro spouštění a zastavení služby, logy a trvalou konfiguraci nastavte v profilu přístup k serveru: lokálně (Harbor běží na stejném stroji) nebo přes SSH s klíčem.");
-                ui.label(RichText::new("Administrativní příkazy potřebují práva správce: sudo bez hesla pro vybrané příkazy, nebo pkexec s dotazem na heslo (jen lokálně).").color(p.muted));
+                #[cfg(unix)]
+                ui.label(RichText::new("Administrativní příkazy potřebují práva správce: sudo bez hesla pro vybrané příkazy, nebo pkexec s jedním ověřením do odpojení či hodiny nečinnosti (jen lokálně).").color(p.muted));
                 if ui.button("Nastavit v Připojení →").clicked() {
                     if let Some(profile) = self.session.profile.clone() {
                         self.load_profile(profile);
@@ -2537,9 +2562,9 @@ impl Harbor {
                     ui.set_min_size(ui.available_size());
                     ui.horizontal_wrapped(|ui| {
                         ui.heading("Log");
-                        let has_file = app.session.snapshot.as_ref().is_some_and(|s| s.log_error.starts_with('/'));
+                        let has_file = app.session.snapshot.as_ref().is_some_and(|s| s.log_error.starts_with('/') || std::path::Path::new(&s.log_error).is_absolute());
                         let before = (app.log_from_file, app.log_lines);
-                        ui.radio_value(&mut app.log_from_file, false, "journal");
+                        ui.radio_value(&mut app.log_from_file, false, if cfg!(windows) && app.session.profile.as_ref().is_some_and(|p|p.host.access==HostAccess::Local) {"Události Windows"} else {"journal"});
                         ui.add_enabled_ui(has_file, |ui| {
                             ui.radio_value(&mut app.log_from_file, true, "error log");
                         });
@@ -3781,7 +3806,10 @@ impl Harbor {
             }
             if ui.button("Plánované zálohy…").clicked() {
                 self.schedule_open = true;
-                self.schedules = schedule::list();
+                self.schedules = schedule::try_list().unwrap_or_else(|e| {
+                    self.message = e.to_string();
+                    Vec::new()
+                });
             }
             if ui.button("Načíst znovu").clicked() {
                 self.reload_backups();
@@ -4108,7 +4136,7 @@ impl Harbor {
                     field(ui, "Heslo znovu", &mut self.encryption_again, true);
                 }
                 ui.label(
-                    RichText::new("InnoDB se čte v jednom konzistentním snímku, server běží dál. Soubor je čitelný jen pro vás (0600).")
+                    RichText::new("InnoDB se čte v jednom konzistentním snímku, server běží dál. Soubor má omezená přístupová práva.")
                         .small()
                         .color(p.muted),
                 );
@@ -4141,7 +4169,7 @@ impl Harbor {
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("Uživatelský časovač systemd spouští tento program s příkazem backup. Databáze a adresář se berou z formuláře Nová záloha (žádná vybraná = všechny uživatelské).")
+                    RichText::new("Plán spouští tento program pod vaším účtem s příkazem backup. Databáze a adresář se berou z formuláře Nová záloha (žádná vybraná = všechny uživatelské).")
                         .color(p.muted),
                 );
                 if self.schedules.is_empty() {
@@ -4174,15 +4202,15 @@ impl Harbor {
                 if let Some(profile)=self.session.profile.as_ref(){
                     ui.label(emphasis(format!("{} · {} · {}",safe_text(&profile.name),endpoint(profile),profile.security_label())));
                 }
-                field(ui, "Kdy (daily, *-*-* 02:30, Mon..Fri 22:00)", &mut self.schedule_calendar, false);
+                field(ui, schedule::TIME_LABEL, &mut self.schedule_calendar, false);
                 ui.horizontal(|ui| {
                     ui.label("Uchovávat záloh");
                     ui.add(egui::DragValue::new(&mut self.schedule_keep).range(1..=365));
                 });
-                field(ui, "Soubor s heslem serveru (chmod 600; prázdné = socket bez hesla)", &mut self.schedule_password_file, false);
-                field(ui, "Soubor s heslem šifrování (volitelné, chmod 600)", &mut self.schedule_encryption_file, false);
+                field(ui, schedule::PASSWORD_LABEL, &mut self.schedule_password_file, false);
+                field(ui, "Soubor s heslem šifrování (volitelné, soukromý soubor)", &mut self.schedule_encryption_file, false);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Náhled jednotek").clicked() {
+                    if ui.button("Náhled plánu").clicked() {
                         self.schedule_preview = match self.schedule_form().and_then(|s| {
                             let binary = schedule::current_binary().map_err(|e| e.to_string())?;
                             schedule::render_units(&s, &binary).map_err(|e| e.to_string())
@@ -4198,14 +4226,14 @@ impl Harbor {
                         let result = self.schedule_form().and_then(|s| {
                             let binary = schedule::current_binary().map_err(|e| e.to_string())?;
                             let current=schedule::render_units(&s,&binary).map_err(|e|e.to_string())?;
-                            if Some(&current)!=self.schedule_preview.as_ref() {return Err("Nastavení se změnilo. Vytvořte nový náhled jednotek.".into());}
+                            if Some(&current)!=self.schedule_preview.as_ref() {return Err("Nastavení se změnilo. Vytvořte nový náhled plánu.".into());}
                             schedule::install(&s, &binary).map_err(|e| e.to_string())
                         });
                         self.message = match result {
                             Ok(note) => note,
                             Err(message) => message,
                         };
-                        self.schedules = schedule::list();
+                        self.schedules = schedule::try_list().unwrap_or_else(|e|{self.message=e.to_string(); Vec::new()});
                     }
                 });
                 if !self.message.is_empty(){ui.label(safe_text(&self.message));}
@@ -4321,8 +4349,10 @@ impl Harbor {
             });
     }
     fn reload_backups(&mut self) {
-        self.backups = list_backups(&self.settings.backup_dir());
-        self.schedules = schedule::list();
+        self.backups = try_list_backups(&self.settings.backup_dir()).unwrap_or_else(|e| {
+            self.message = e.to_string();
+            Vec::new()
+        });
         self.backups_loaded = true;
         if self
             .selected_backup
@@ -4734,7 +4764,7 @@ impl Harbor {
                                 self.message = error.to_string();
                             }
                             self.ask = None;
-                            self.schedules = schedule::list();
+                            self.schedules = schedule::try_list().unwrap_or_else(|e|{self.message=e.to_string(); Vec::new()});
                         }
                         Ask::Update(offer) => {
                             if self.updates.start_install_confirmed(&offer) {
@@ -5409,33 +5439,26 @@ impl Harbor {
         self.protect_close(ctx);
     }
 }
-/// sudoers rule allowing exactly the commands Harbor runs with elevation.
-const SUDOERS_EXAMPLE: &str = "uzivatel ALL=(root) NOPASSWD: /usr/bin/systemctl, /usr/bin/journalctl, \\\n  /usr/bin/tail, /usr/bin/cat, /usr/bin/tee, /usr/bin/cp, /usr/bin/mv, \\\n  /usr/bin/rm, /usr/bin/mktemp, /usr/sbin/mariadbd, /usr/libexec/mariadbd";
 /// Writes a file readable by the owner only; empty path = ~/harbor-export-<time>.csv.
 fn write_private(path: &str, content: &str) -> std::result::Result<String, String> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    let home = || std::env::home_dir().ok_or("Domovský adresář není dostupný.");
     let path = if path.trim().is_empty() {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
         let stamp: String = utc_timestamp(std::time::SystemTime::now())
             .chars()
             .filter(|c| c.is_ascii_digit())
             .collect();
-        format!("{home}/harbor-export-{stamp}.csv")
+        home()?
+            .join(format!("harbor-export-{stamp}.csv"))
+            .display()
+            .to_string()
     } else if let Some(rest) = path.trim().strip_prefix("~/") {
-        format!(
-            "{}/{rest}",
-            std::env::var("HOME").unwrap_or_else(|_| ".".into())
-        )
+        home()?.join(rest).display().to_string()
     } else {
         path.trim().to_string()
     };
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| format!("Soubor {path} nelze vytvořit: {e}"))?;
+    let mut file =
+        create_private_file(&path).map_err(|e| format!("Soubor {path} nelze vytvořit: {e}"))?;
     file.write_all(content.as_bytes())
         .map_err(|e| format!("Zápis do {path} selhal: {e}"))?;
     Ok(path)

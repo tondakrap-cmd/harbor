@@ -661,16 +661,8 @@ async fn backup(
     }
     let mut part = request.path.as_os_str().to_owned();
     part.push(".part");
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Backups contain all data: readable by the owner only.
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&part)
-            .map_err(|e| file_error("vytvoření souboru zálohy", e))?
-    };
+    let file =
+        crate::create_private_file(&part).map_err(|e| file_error("vytvoření souboru zálohy", e))?;
     let part = PartialFile(PathBuf::from(part));
     let mut zip = ZipWriter::new(file);
     let password = request.encryption.clone();
@@ -758,11 +750,13 @@ async fn backup(
     // process created the destination while we were dumping.
     fs::hard_link(&part.0, &request.path).map_err(|e| file_error("zveřejnění zálohy", e))?;
     drop(part);
+    #[cfg(unix)]
     let dir = request
         .path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    #[cfg(unix)]
     fs::File::open(dir)
         .and_then(|f| f.sync_all())
         .map_err(|e| file_error("uložení adresáře záloh", e))?;
@@ -971,14 +965,18 @@ async fn dump_rows(
         out.record(kind, name);
         out.record("GENERATED", generated);
     }
+    if listed.is_empty() {
+        return Err(Error::Validation(format!(
+            "Nejsou dostupné sloupce tabulky {}.{}.",
+            safe_text(database),
+            safe_text(table)
+        )));
+    }
     let columns: Vec<(String, String)> = listed
         .into_iter()
         .filter(|(_, _, generated)| generated == "NEVER")
         .map(|(name, kind, _)| (name, kind))
         .collect();
-    if columns.is_empty() {
-        return Ok(0);
-    }
     let expressions: Vec<String> = columns
         .iter()
         .map(|(name, data_type)| value_expression(&quote_ident(name), data_type))
@@ -988,9 +986,15 @@ async fn dump_rows(
         .map(|(name, _)| quote_ident(name))
         .collect::<Vec<_>>()
         .join(",");
+    // A table with only generated columns can still contain rows. Preserve
+    // their multiplicity with INSERT INTO t () VALUES (),() in the same snapshot.
+    let tuple = if expressions.is_empty() {
+        "'()'".to_string()
+    } else {
+        format!("CONCAT('(', {}, ')')", expressions.join(", ',', "))
+    };
     let query = format!(
-        "SELECT CONCAT('(', {}, ')') FROM {}.{}",
-        expressions.join(", ',', "),
+        "SELECT {tuple} FROM {}.{}",
         quote_ident(database),
         quote_ident(table)
     );
@@ -1700,8 +1704,19 @@ impl BackupFile {
         file_label(&self.path)
     }
 }
-/// `$XDG_DATA_HOME/harbor/backups`, or `~/.local/share/harbor/backups`.
+/// Per-user data directory (LOCALAPPDATA on Windows, XDG data home on Unix).
 pub fn default_backup_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::home_dir().map(|p| p.join("AppData").join("Local")))
+            .unwrap_or_default()
+            .join("harbor")
+            .join("backups")
+    }
+    #[cfg(unix)]
     std::env::var_os("XDG_DATA_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -1711,24 +1726,38 @@ pub fn default_backup_dir() -> PathBuf {
 }
 /// Backup archives in a directory, newest first.
 pub fn list_backups(dir: &Path) -> Vec<BackupFile> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+    try_list_backups(dir).unwrap_or_default()
+}
+
+/// Distinguish an empty or not-yet-created directory from a failed scan.
+pub fn try_list_backups(dir: &Path) -> Result<Vec<BackupFile>> {
+    let failure = |e| file_error(&format!("čtení adresáře záloh {}", dir.display()), e);
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(failure(e)),
     };
-    let mut files: Vec<BackupFile> = entries
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "zip"))
-        .map(|e| {
-            let metadata = e.metadata().ok();
-            BackupFile {
-                path: e.path(),
-                bytes: metadata.as_ref().map_or(0, |m| m.len()),
-                modified: metadata.and_then(|m| m.modified().ok()),
-                manifest: read_manifest(&e.path()).map_err(|e| e.to_string()),
-            }
-        })
-        .collect();
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(failure)?;
+        let path = entry.path();
+        if !path
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("zip"))
+            || !entry.file_type().map_err(failure)?.is_file()
+        {
+            continue;
+        }
+        let metadata = entry.metadata().map_err(failure)?;
+        files.push(BackupFile {
+            manifest: read_manifest(&path).map_err(|e| e.to_string()),
+            path,
+            bytes: metadata.len(),
+            modified: metadata.modified().ok(),
+        });
+    }
     files.sort_by(|a, b| b.modified.cmp(&a.modified).then(b.path.cmp(&a.path)));
-    files
+    Ok(files)
 }
 /// Lowercase ASCII slug of a profile name for file and unit names.
 pub fn slug(name: &str) -> String {
@@ -2002,6 +2031,13 @@ mod tests {
             dir.join("prod-ruční.zip").exists() && dir.join("jiny-20250101-000000.zip").exists()
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn rows_with_only_generated_columns_are_counted() {
+        assert_eq!(
+            insert_row_count("INSERT INTO `t` () VALUES\n(),\n()").unwrap(),
+            2
+        );
     }
     #[test]
     fn binary_and_bit_columns_use_lossless_literals() {

@@ -1,5 +1,27 @@
 # Ověření a balení Harboru
 
+## Harbor 0.8.0 – místní sestavení
+
+[Původní review](REVIEW-WINDOWS.md) · [MSI a ZIP pro Windows](WINDOWS.md#sestavení-a-kontrola)
+
+| Prostředí | Ověření | Hranice ověření |
+| --- | --- | --- |
+| Windows x64, Rust 1.88.0 MSVC | 186 úspěšných testů, žádný neúspěšný, 13 standardně vynechaných. Formátování, Clippy, spuštění desktopu v demu a kontrola tabulky spojení v okně 1280 × 800. | Ověření jednoho počítače a jeho uživatelského prostředí. |
+| Windows, volitelné testy | Vytvoření, úprava, výpis a odstranění dočasné úlohy, uložení a odstranění testovacího pověření. Stav běžící služby, místo na disku, dotaz do protokolu událostí. Zápis a záloha konfigurace v dočasném adresáři. | Testy nezastavují ani nerestartují službu na počítači. Oprávnění k ovládání konkrétní služby závisí na instalaci. |
+| MariaDB 11.4.5, Windows | V izolované databázi nejdřív 1 klient, poté 2 klienti stejného účtu z 127.0.0.1 a ::1. Počty sedí a pokus ukončit monitor vlastní akcí je odmítnut. Šifrovaná záloha, ověření a obnova čtyř řádků včetně generovaných sloupců. | Test přes TCP bez TLS na místních rozhraních. Lze opakovat volbou --monitor podle návodu pro Windows. |
+| Windows Installer | Kontrola identity a verze v databázi MSI, porovnání zabalených souborů s originály, vytvoření administrativního obrazu a spuštění obou klientů s --version. | Bez registrace produktu v profilu, bez interaktivního upgradu a bez podpisu vydavatele. WiX dark při dekompilaci hlásí DARK1059 u standardních událostí dialogů, získané soubory odpovídají originálům. |
+| Ubuntu 24.04 ve WSL | 192 úspěšných testů, žádný neúspěšný, 17 standardně vynechaných. Clippy, PTY, znovupoužití procesu, zkrácený test časového limitu a odmítnutí nepovolených zpráv. | Zkrácený test nečeká hodinu. |
+| AlmaLinux 9.9 x86_64 | V izolovaném uživatelském jmenném prostoru sestaveny a nainstalovány oba RPM. Kontrola SHA-256, rpm -V, verze aplikací. V jednom pomocném procesu na klienta a režim se ověřilo čtení logu a konfigurace, zápis do dočasného adresáře a opakované čtení. Režim jen pro čtení zápis odmítl. | Pomocný proces spuštěn přímo uvnitř izolovaného prostředí. Bez systémového dialogu polkit, živého systemd a ověření pravidel SELinux na cílovém počítači. |
+
+### Kontrola přihlášení na pracovní stanici AlmaLinuxu
+
+U místního profilu vyberte pkexec a uložte ho. Po připojení otevřete stránku služby,
+potvrďte systémovou výzvu a opakovaně obnovte čtení logu a konfigurace.
+Při použití stejného připojení nemá každé obnovení žádat další potvrzení.
+Odpojte se nebo nechte správcovskou relaci 60 minut nečinnou.
+Další požadavek vyžaduje nové ověření podle pravidel stanice.
+Při odmítnutí se má zobrazit chyba a žádný zápis se nemá automaticky opakovat.
+
 ## Harbor 0.7.0: doložené dílčí kontroly
 
 | Oblast | Co prošlo | Hranice ověření |

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Harbor" Language="1029" Codepage="1250" Version="$(var.Version)"
+           Manufacturer="Harbor" UpgradeCode="7650EA98-8049-4739-9072-6AB668ECAEA8">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited"
+             Description="Harbor – správa MariaDB" Platform="x64" SummaryCodepage="1250"/>
+    <MajorUpgrade DowngradeErrorMessage="Je už nainstalovaná novější verze Harboru." Schedule="afterInstallInitialize"/>
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high"/>
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/tondakrap-cmd/harbor"/>
+    <UIRef Id="WixUI_Minimal"/>
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.Source)\license.rtf"/>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProgramsDir" Name="Programs">
+          <Directory Id="INSTALLDIR" Name="Harbor">
+            <Component Id="Desktop" Guid="56EA7507-6BA1-489C-B07A-AAE67272A4DA" Win64="yes">
+              <File Id="DesktopExe" Source="$(var.Source)\harbor.exe"/>
+              <File Id="License" Source="$(var.Source)\LICENSE.txt"/>
+              <File Id="Notices" Source="$(var.Source)\licenses.zip"/>
+              <File Id="Guide" Source="$(var.Source)\WINDOWS.md"/>
+              <Shortcut Id="LaunchDesktop" Directory="ProgramMenuFolder" Name="Harbor" WorkingDirectory="INSTALLDIR" Target="[#DesktopExe]"/>
+              <RegistryValue Root="HKCU" Key="Software\Harbor" Name="Desktop" Type="string" Value="[INSTALLDIR]" KeyPath="yes"/>
+              <RemoveFolder Id="RemoveInstallDir" Directory="INSTALLDIR" On="uninstall"/>
+            </Component>
+            <Component Id="Terminal" Guid="FE8FA019-F546-47EF-B52C-F5D9C69B933B" Win64="yes">
+              <File Id="TuiExe" Source="$(var.Source)\harbor-tui.exe"/>
+              <Shortcut Id="LaunchTerminal" Directory="ProgramMenuFolder" Name="Harbor TUI" WorkingDirectory="INSTALLDIR" Target="[#TuiExe]"/>
+              <RegistryValue Root="HKCU" Key="Software\Harbor" Name="Terminal" Type="string" Value="[INSTALLDIR]" KeyPath="yes"/>
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder"/>
+    </Directory>
+    <Feature Id="Harbor" Title="Harbor" Level="1">
+      <ComponentRef Id="Desktop"/>
+      <ComponentRef Id="Terminal"/>
+    </Feature>
+  </Product>
+</Wix>

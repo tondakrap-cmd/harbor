@@ -5,18 +5,21 @@ use crate::*;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::{Read, Write},
     net::{TcpStream, ToSocketAddrs},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::Command,
     sync::{
         mpsc::{self, Receiver, TryRecvError},
         Arc,
     },
     thread,
     time::Duration,
+};
+#[cfg(unix)]
+use std::{
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    process::Command,
 };
 
 const REPO_RELEASES: &str = "https://api.github.com/repos/tondakrap-cmd/harbor/releases";
@@ -51,18 +54,21 @@ impl Product {
 pub enum PackageKind {
     Deb,
     Rpm,
+    Msi,
 }
 impl PackageKind {
     pub fn extension(self) -> &'static str {
         match self {
             Self::Deb => ".deb",
             Self::Rpm => ".rpm",
+            Self::Msi => ".msi",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Self::Deb => "DEB",
             Self::Rpm => "RPM",
+            Self::Msi => "MSI",
         }
     }
 }
@@ -153,12 +159,20 @@ pub struct UpdateOffer {
 impl UpdateOffer {
     pub fn summary(&self) -> String {
         match (&self.package, self.kind) {
+            (_, Some(PackageKind::Msi)) if !self.can_install() => format!(
+                "Je dostupná verze {}. Chybí instalační balíček Windows x64 nebo jeho SHA256SUMS.",
+                self.latest
+            ),
             (Some(package), Some(kind)) => format!(
                 "Je dostupná verze {}. Běží {}. Lze nainstalovat balíček {} ({}).",
                 self.latest,
                 self.running,
                 package.name,
                 kind.label()
+            ),
+            _ if cfg!(windows) && self.kind.is_none() => format!(
+                "Je dostupná verze {}. Běží {}. Stáhněte ZIP pro Windows z https://github.com/tondakrap-cmd/harbor/releases",
+                self.latest, self.running
             ),
             _ => format!(
                 "Je dostupná verze {}. Běží {}. Pro tento systém není k dispozici balíček DEB ani RPM.",
@@ -167,7 +181,7 @@ impl UpdateOffer {
         }
     }
     pub fn can_install(&self) -> bool {
-        self.package.is_some()
+        self.package.is_some() && (self.kind != Some(PackageKind::Msi) || self.checksums.is_some())
     }
 }
 
@@ -247,6 +261,11 @@ struct GithubAsset {
 
 /// Detect DEB or RPM from os-release, then from `dpkg` / `rpm` on PATH.
 pub fn detect_package_kind() -> Option<PackageKind> {
+    #[cfg(windows)]
+    {
+        Some(PackageKind::Msi)
+    }
+    #[cfg(unix)]
     detect_package_kind_from(
         fs::read_to_string("/etc/os-release").ok().as_deref(),
         command_exists("dpkg"),
@@ -341,6 +360,7 @@ fn package_matches_release(name: &str, product: Product, kind: PackageKind, vers
     }
     let package = product.package_prefix();
     match kind {
+        PackageKind::Msi => name == format!("harbor-{version}-windows-x64.msi"),
         PackageKind::Deb => {
             let prefix = format!("{package}_{version}-");
             let Some(rest) = name.strip_prefix(&prefix) else {
@@ -420,10 +440,37 @@ pub trait PackageInstaller: Send + Sync {
     ) -> Result<()>;
 }
 
-/// Inspects metadata, runs apt-get/dnf and checks the installed version.
+/// Inspect package metadata, then hand off to the platform installer.
 #[derive(Clone, Debug, Default)]
 pub struct SystemInstaller;
 impl PackageInstaller for SystemInstaller {
+    #[cfg(windows)]
+    fn install(&self, _: Product, kind: PackageKind, path: &Path, version: &str) -> Result<()> {
+        if kind != PackageKind::Msi {
+            return Err(Error::Unsupported(
+                "Ve Windows je podporována instalace MSI.".into(),
+            ));
+        }
+        validate_msi(path, version)?;
+        // The Windows Installer wizard may need the running client to close. Give
+        // it its own private file and never wait for the UI from the update worker.
+        let copy = stage_package(
+            &format!("harbor-{version}-windows-x64.msi"),
+            &fs::read(path).map_err(|e| Error::File(e.to_string()))?,
+        )?;
+        let mut child = std::process::Command::new(crate::win::system_dir()?.join("msiexec.exe"))
+            .arg("/i")
+            .arg(copy.package())
+            .arg("/norestart")
+            .spawn()
+            .map_err(|e| Error::Job(format!("Windows Installer: {e}")))?;
+        thread::spawn(move || {
+            let _ = child.wait();
+            drop(copy);
+        });
+        Ok(())
+    }
+    #[cfg(unix)]
     fn install(
         &self,
         product: Product,
@@ -435,6 +482,38 @@ impl PackageInstaller for SystemInstaller {
         install_package(kind, path)?;
         verify_installed_version(product, expected_version)
     }
+}
+
+/// Check the Windows Installer database without running installer actions.
+#[cfg(windows)]
+fn validate_msi(path: &Path, version: &str) -> Result<()> {
+    let valid: bool = crate::win::powershell(
+        r#"
+$msi = New-Object -ComObject WindowsInstaller.Installer
+$db = $msi.OpenDatabase($r.path,0)
+$view = $db.OpenView('SELECT * FROM Property')
+$null = $view.Execute()
+$fields = @{}
+while ($row = $view.Fetch()) { $fields[$row.StringData(1)] = $row.StringData(2) }
+return ($fields.UpgradeCode -eq '{7650EA98-8049-4739-9072-6AB668ECAEA8}' -and $fields.ProductName -eq 'Harbor' -and $fields.ProductVersion -ceq $r.version)
+"#,
+        serde_json::json!({"path":path,"version":version}),
+    )?;
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::Job(
+            "Metadata MSI neodpovídají vydání Harboru.".into(),
+        ))
+    }
+}
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "Checks the MSI generated by scripts/package-windows.py without installing it"]
+fn windows_msi_metadata() {
+    let path = PathBuf::from(std::env::var_os("HARBOR_TEST_MSI").unwrap());
+    validate_msi(&path, env!("CARGO_PKG_VERSION")).unwrap();
+    assert!(validate_msi(&path, "1.2.3.4").is_err());
 }
 
 /// Download the matching package and install it. Call only after the user confirms.
@@ -462,6 +541,28 @@ pub fn install_update_with(
             "Vybraný balíček neodpovídá vydání ani cílové platformě.".into(),
         ));
     }
+    if kind == PackageKind::Msi {
+        let base = format!(
+            "https://github.com/tondakrap-cmd/harbor/releases/download/{}/",
+            offer.tag
+        );
+        if ![
+            offer.latest.clone(),
+            format!("v{}", offer.latest),
+            format!("V{}", offer.latest),
+        ]
+        .contains(&offer.tag)
+            || package.url != format!("{base}{}", package.name)
+            || !offer
+                .checksums
+                .as_ref()
+                .is_some_and(|s| s.name == "SHA256SUMS" && s.url == format!("{base}SHA256SUMS"))
+        {
+            return Err(Error::Job(
+                "MSI vyžaduje balíček a SHA256SUMS ze stejného vydání Harboru.".into(),
+            ));
+        }
+    }
     if package.size > MAX_PACKAGE as u64 {
         return Err(Error::Job("Balíček vydání je příliš velký.".into()));
     }
@@ -487,12 +588,16 @@ pub fn install_update_with(
             safe_text(&offer.tag)
         ))
     })?;
+    if kind == PackageKind::Msi {
+        return Ok(format!("Spuštěn instalátor Harbor {} pro oba klienty. Zavřete Harbor a dokončete průvodce. Původní přenosný ZIP zůstane beze změny.",offer.latest));
+    }
     Ok(format!(
         "Harbor {} je nainstalován. Ukončete aplikaci a spusťte ji znovu.",
         offer.latest
     ))
 }
 
+#[cfg(unix)]
 fn inspect_package(
     kind: PackageKind,
     product: Product,
@@ -501,6 +606,7 @@ fn inspect_package(
 ) -> Result<()> {
     let expected_name = product.package_prefix();
     match kind {
+        PackageKind::Msi => return Err(Error::Unsupported("MSI je určen pro Windows.".into())),
         PackageKind::Deb => {
             let output = Command::new("dpkg-deb")
                 .args(["--field"])
@@ -559,6 +665,7 @@ fn inspect_package(
     Ok(())
 }
 
+#[cfg(unix)]
 fn verify_installed_version(product: Product, expected_version: &str) -> Result<()> {
     let package = product.package_prefix();
     let deb = Command::new("dpkg-query")
@@ -631,11 +738,7 @@ pub fn stage_package_in(parent: &Path, name: &str, bytes: &[u8]) -> Result<Stage
     let name = package_file_name(name)?;
     let dir = fresh_private_dir(parent)?;
     let path = dir.join(name);
-    let write = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
+    let write = crate::create_private_file(&path)
         .and_then(|mut file| file.write_all(bytes).and_then(|_| file.sync_all()));
     if let Err(error) = write {
         let _ = fs::remove_file(&path);
@@ -645,6 +748,7 @@ pub fn stage_package_in(parent: &Path, name: &str, bytes: &[u8]) -> Result<Stage
             path.display()
         )));
     }
+    #[cfg(unix)]
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|e| {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir(&dir);
@@ -655,8 +759,13 @@ pub fn stage_package_in(parent: &Path, name: &str, bytes: &[u8]) -> Result<Stage
 
 /// Create `path` exclusively with mode 0700. An existing file or directory is rejected.
 pub fn create_private_dir(path: &Path) -> Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(path) {
+    #[cfg(unix)]
+    let created = fs::DirBuilder::new().mode(0o700).create(path);
+    #[cfg(windows)]
+    let created = crate::files::create_directory(path);
+    match created {
         Ok(()) => {
+            #[cfg(unix)]
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| {
                 let _ = fs::remove_dir(path);
                 Error::File(format!("nelze nastavit práva {}: {e}", path.display()))
@@ -693,8 +802,7 @@ fn fresh_private_dir(parent: &Path) -> Result<PathBuf> {
 
 fn random_suffix() -> Result<String> {
     let mut bytes = [0u8; 16];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
+    getrandom::getrandom(&mut bytes)
         .map_err(|e| Error::File(format!("nelze získat náhodné jméno adresáře: {e}")))?;
     Ok(hex(&bytes))
 }
@@ -746,6 +854,14 @@ fn hex(bytes: &[u8]) -> String {
 
 pub fn install_argv(kind: PackageKind, path: &Path, elevate: bool) -> Vec<String> {
     let installer = match kind {
+        PackageKind::Msi => {
+            return vec![
+                "msiexec.exe".into(),
+                "/i".into(),
+                path.display().to_string(),
+                "/norestart".into(),
+            ]
+        }
         PackageKind::Deb => vec![
             "apt-get".into(),
             "install".into(),
@@ -771,6 +887,7 @@ pub fn install_argv(kind: PackageKind, path: &Path, elevate: bool) -> Vec<String
     argv
 }
 
+#[cfg(unix)]
 fn install_package(kind: PackageKind, path: &Path) -> Result<()> {
     let elevate = unsafe { libc::geteuid() } != 0;
     let argv = install_argv(kind, path, elevate);
@@ -899,7 +1016,7 @@ impl UpdateSession {
             return false;
         }
         if !confirmed.can_install() {
-            self.message = "Pro tento systém není k dispozici balíček DEB ani RPM.".into();
+            self.message = confirmed.summary();
             return false;
         }
         let lookup = Arc::clone(&self.lookup);

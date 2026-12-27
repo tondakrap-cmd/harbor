@@ -4,8 +4,8 @@ Správce MariaDB v Rustu: desktop `harbor` (egui/eframe) a samostatný terminál
 `harbor-tui` (Ratatui/Crossterm). Oba mají 14 obrazovek nad společným jádrem.
 Pro první vyzkoušení bez serveru spusťte `harbor --demo` nebo `harbor-tui --demo`.
 
-**Harbor 0.7.0.** Číslo sestavení v Cargo je `0.7.0`. Nové postupy níže platí
-pro tento zdrojový strom.
+**Harbor 0.8.0** zahrnuje místní správu MariaDB na Windows, jednu ověřenou relaci
+pro místní Linux a detail spojení včetně vlastního monitoru.
 
 [Harbor ve službě](docs/OPERATIONS.md): bezpečné připojení, hledání blokující
 transakce, záloha, kontrola cíle před obnovou a postup při havárii.
@@ -15,9 +15,17 @@ V repozitáři: [ovládání TUI](docs/TUI.md) · [architektura](docs/ARCHITECTU
 [Původní zadání](PROJECT_BRIEF.md) a [přenosový manifest](TRANSFER_MANIFEST.json)
 popisují historické předání návrhů, ne obsah aktuální verze.
 
+## Windows x64
+
+[Instalace, zálohy a sestavení MSI a ZIPu](docs/WINDOWS.md).
+Instalátor přidá do nabídky Start **Harbor** a **Harbor TUI** pro aktuálního uživatele.
+Z přenosného ZIPu spusťte po rozbalení **harbor.exe** nebo v PowerShellu
+`.\harbor-tui.exe --demo`. Oba klienti podporují MariaDB přes TCP, Správce pověření,
+zálohy na NTFS, Plánovač úloh, místní službu Windows a správu Linuxu přes SSH.
+
 ## Spuštění ze zdrojů
 
-Cíle balení: Ubuntu 24.04 LTS a AlmaLinux 9, x86_64. V kořeni repozitáře
+Linuxové cíle balení jsou Ubuntu 24.04 LTS a AlmaLinux 9, x86_64. V kořeni repozitáře
 `rustup` vybere Rust 1.88.0 podle [rust-toolchain.toml](rust-toolchain.toml).
 Potřebujete také C překladač a linker. Na stroji bez grafiky stačí sestavit TUI:
 
@@ -117,7 +125,8 @@ potřeba při sestavení ani při běhu.
 
 ## Data a změny
 
-Oba klienti používají `$XDG_CONFIG_HOME/harbor/settings.json`, jinak
+Na Windows viz [umístění souborů a hesel](docs/WINDOWS.md#připojení-a-soubory).
+Na Linuxu oba klienti používají `$XDG_CONFIG_HOME/harbor/settings.json`, jinak
 `~/.config/harbor/settings.json`. Sdílejí profily a interval obnovy (výchozí 5 s);
 motiv má každý vlastní. Přihlašovací heslo v profilu není. Volitelné zapamatování
 vyžaduje uložený profil, úspěšné přihlášení a dostupné systémové úložiště Secret
@@ -137,6 +146,12 @@ vyzkoušet [vyhledání blokující relace](docs/OPERATIONS.md#aplikace-čeká-n
 
 QPS se počítá ze změny čítače `Questions` za skutečně uplynulý čas. Od globální
 hodnoty se odečítají dotazy vlastní monitorovací relace, ne dalších spojení.
+Detail **Spojení** ukazuje počet spojení na serveru i počet zobrazených řádků.
+Monitorovací relaci označuje slovem **Harbor** podle ID spojení, nezobrazuje
+její interní dotaz a nedovolí ji ukončit. Další klienti stejného účtu zůstávají
+samostatně s adresou a portem. Při aktivním filtru, omezených oprávněních
+nebo změně mezi vzorky se může počet viditelných řádků lišit od celkového.
+
 První vzorek nemá rychlost; restart, reset čítače či nové spojení začínají nový úsek.
 Graf drží nejvýše 120 vzorků. Počty tabulek a velikosti v přehledu se běžně měří
 nejvýše jednou za 60 s. Velikosti a počty řádků jsou odhady z `information_schema`.
@@ -204,6 +219,16 @@ přes **SSH** (`uživatel@hostitel`, přihlášení klíčem nebo agentem; SSH b
 a nevytváří tunel pro SQL). Zkontrolujte cíl a název služby. Příkazy běží s právy
 daného uživatele, volitelně přes `sudo -n` nebo lokálně přes `pkexec`.
 
+Na AlmaLinuxu zvolte v **Připojení → Přístup k serveru** možnost **lokálně**
+a **pkexec**, profil uložte a připojte se znovu. V TUI odpovídají volby
+`LOCAL` a `PKEXEC`. První správcovský požadavek spustí ověření přes
+[polkit](https://polkit.pages.freedesktop.org/polkit/pkexec.1.html).
+Harbor poté posílá požadavky stejnému procesu. Relace končí odpojením,
+změnou připojení, ukončením klienta nebo po **60 minutách bez správcovského
+požadavku**. Běžné dotazy SQL a kontrola stavu služby lhůtu neprodlužují.
+Harbor neukládá systémové heslo. Ověření instalace aktualizací, přístupu ke
+klíčence, přihlášení do MariaDB a přístup přes SSH jsou samostatné.
+
 - **Služba a logy:** stav jednotky systemd, PID, doba běhu, obsazení disku s daty;
   spuštění, restart, zastavení (opsat název služby); journal nebo error log s filtrem.
 - **Trvalá konfigurace:** Harbor spravuje jen vlastní soubor `zz-harbor.cnf` ve skupině
@@ -237,9 +262,11 @@ Nejde o porovnání datových řádků ani automatickou synchronizaci.
 
 V *Nastavení* desktopu i TUI je běžící verze. Kontrola stáhne nejnovější vydání
 z [GitHub Releases](https://github.com/tondakrap-cmd/harbor/releases) a koncepty
-přeskočí. Je-li vydání vyšší, Harbor nabídne aktualizaci. Nainstaluje odpovídající
-balíček DEB nebo RPM, pokud ve vydání je; jinak řekne, že balíček není k dispozici.
-Instalace začne až po potvrzení.
+přeskočí. Pokud vydání obsahuje novější odpovídající balíček, Harbor nabídne
+aktualizaci. Linux používá DEB nebo RPM. Windows vyžadují MSI pro x64
+a soubor SHA256SUMS ze stejného vydání. Instalace začne až po potvrzení.
+Ve Windows dokončete instalaci v průvodci a spouštějte novou verzi z nabídky Start.
+Původní přenosný ZIP zůstane beze změny.
 
 ### Před potvrzením změny
 

@@ -1,4 +1,10 @@
-# Architektura Harboru (0.7.0)
+# Architektura Harboru (0.8.0)
+
+Platformní rozdíly popisuje [Harbor pro Windows](WINDOWS.md). Přístupová práva
+souborů jsou soustředěna ve [files.rs](../crates/harbor-core/src/files.rs).
+Linux používá režim 0600, Windows chráněný seznam oprávnění DACL při vytvoření
+a kontrolu vlastníka a přístupu přes otevřený soubor. Linuxové časovače
+jsou v [schedule/systemd.rs](../crates/harbor-core/src/schedule/systemd.rs).
 
 Desktop a TUI jsou samostatné procesy nad stejnou knihovnou. Nepotřebují
 webový server, vlastní službu Harboru ani společný proces na pozadí. Volitelná
@@ -42,7 +48,8 @@ a potvrzení. Stav připojení a načtená data drží `Session` v daném proces
 
 Snímek čte stav, databáze, účty a procesy podle oprávnění. Při nedostupnosti
 `mysql.user` uvede omezení a zkusí `CURRENT_USER()`. Vlastní monitorovací
-spojení není v seznamu procesů. Přehled počtů tabulek a součtů
+spojení je v seznamu označené podle `CONNECTION_ID()`. Před ukončením spojení backend
+monitor vždy vyloučí z výběru. Stejné jméno účtu ani IP adresu nepoužívá jako identifikátor. Přehled počtů tabulek a součtů
 `DATA_LENGTH + INDEX_LENGTH` používá mezipaměť s výchozím intervalem 60 s.
 To není měření volného místa na disku.
 
@@ -107,7 +114,7 @@ a [přehled TUI](../crates/harbor-tui/src/ui/cockpit.rs). Každý klient má vla
   při nahrazení nejprve provede `DROP DATABASE`. Závěrečný `COMMIT` potvrdí
   i poslední zápisy při `autocommit=0`, nezajistí však atomickou obnovu s DDL.
 - [schedule.rs](../crates/harbor-core/src/schedule.rs) generuje uživatelské
-  jednotky systemd `.service` a `.timer`. Nově instalované jednotky spouštějí
+  jednotky systemd a úlohy Plánovače Windows. Oba systémy spouštějí
   `backup --profile-id …` na stroji klienta s otiskem uloženého připojení
   (`--profile-pin`). Při neshodě CLI zálohu nespustí. Nejde o správu systémové
   služby MariaDB.
@@ -115,21 +122,29 @@ a [přehled TUI](../crates/harbor-tui/src/ui/cockpit.rs). Každý klient má vla
   systemd, disk, logy a `zz-harbor.cnf`. Profil může přístup vypnout (výchozí),
   spouštět příkazy lokálně nebo přes `ssh` v režimu `BatchMode=yes`. Zvýšení
   oprávnění je volitelné (`sudo -n`, lokálně i `pkexec`). SSH netuneluje SQL.
+  Na Linuxu drží worker po ověření jeden [pomocný proces](../crates/harbor-core/src/host/admin.rs)
+  s pevnou službou, režimem zápisu a adresářem. Komunikuje po dvou anonymních rourách typovanými
+  zprávami bez obecných příkazů shellu. Konec vstupu nebo hodina bez požadavku proces ukončí.
+  Po výpadku komunikace se nedokončené zápisy automaticky neopakují.
+  Na Windows používá klient Windows PowerShell bez profilu a předává data přes standardní vstup v JSON.
+  Formulářová data se nevkládají do zdrojového kódu skriptů.
 
 ## Profily, oprávnění a tajemství
 
 [ConfigStore](../crates/harbor-core/src/config.rs) načte `harbor/settings.json`
-pod absolutním `$XDG_CONFIG_HOME`, jinak pod `~/.config`. Při změně zamkne
+na Windows pod `%APPDATA%`, na Linuxu pod absolutním `$XDG_CONFIG_HOME`, jinak pod `~/.config`. Při změně zamkne
 `settings.lock`, přečte aktuální stav a zapíše dočasný soubor, který po synchronizaci
 atomicky přejmenuje. `Settings` a `Profile` zachovávají neznámá pole. Starší
 profily bez ID získají při načtení stabilní identifikátor odvozený z názvu.
 
 Výchozí nový profil používá `harbor@localhost:3306`, TCP s `VerifyIdentity`
 a bez zapamatování hesla. Alternativou je výslovné testovací TCP bez TLS
-nebo Unix socket s absolutní cestou. Heslo není polem profilu. [Secret Service](../crates/harbor-core/src/secrets.rs)
-používá ID uloženého profilu, nikoli název. Zadané heslo má přednost před uloženým;
+nebo na Linuxu Unix socket s absolutní cestou. Heslo není polem profilu. [Secret Service](../crates/harbor-core/src/secrets.rs)
+na Linuxu a Správce pověření na Windows používají ID uloženého profilu.
+Před použitím nebo uložením hesla se kontroluje uložené připojení. Změna účtu,
+přenosu, režimu TLS nebo cesty CA u zapamatovaného připojení přidělí nové ID. Zadané heslo má přednost před uloženým;
 pracovník ho ukládá až po úspěšném přihlášení. `pending_password_removals`
-obsahuje ID smazaných profilů, jejichž heslo se nepodařilo odstranit.
+obsahuje stará ID po odebrání nebo změně připojení, u kterých čeká odstranění hesla.
 
 Příznak `read_only` je výchozně vypnutý. `Session` v UI blokuje `Apply`, obnovu,
 zápisy konzole, ovládání služby a zápis konfigurace. Obnovu blokuje i společný

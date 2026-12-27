@@ -1,6 +1,8 @@
 use harbor_core::*;
 use sha2::{Digest, Sha256};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
+#[cfg(unix)]
+use std::{fs, os::unix::fs::PermissionsExt};
+use std::{path::Path, sync::Arc};
 
 fn asset(name: &str) -> ReleaseAsset {
     ReleaseAsset {
@@ -203,6 +205,7 @@ fn update_session_uses_the_lookup_double_without_network() {
 }
 
 #[test]
+#[cfg(unix)]
 fn staging_rejects_an_existing_directory_and_keeps_owner_only_permissions() {
     let parent =
         std::env::temp_dir().join(format!("harbor-update-stage-test-{}", std::process::id()));
@@ -414,4 +417,38 @@ fn confirmed_offer_is_invalidated_when_a_new_check_starts() {
     assert!(session.start_check());
     assert!(session.offer().is_none());
     assert!(!session.start_install_confirmed(&confirmed));
+}
+
+#[test]
+fn windows_package_matches_both_clients_and_requires_release_checksums() {
+    let name = "harbor-0.7.0-windows-x64.msi";
+    let r = release(
+        "v0.7.0",
+        false,
+        vec![
+            asset(name),
+            asset("harbor-0.7.0-windows-x64.zip"),
+            asset("harbor-0.7.0-windows-arm64.msi"),
+        ],
+    );
+    for product in [Product::Desktop, Product::Tui] {
+        assert_eq!(
+            update::matching_package(&r, product, PackageKind::Msi)
+                .unwrap()
+                .name,
+            name
+        );
+        let mut offer = UpdateOffer {
+            running: "0.6.1".into(),
+            latest: "0.7.0".into(),
+            tag: r.tag.clone(),
+            product,
+            kind: Some(PackageKind::Msi),
+            package: Some(asset(name)),
+            checksums: None,
+        };
+        assert!(!offer.can_install());
+        offer.checksums = Some(asset("SHA256SUMS"));
+        assert!(offer.can_install());
+    }
 }

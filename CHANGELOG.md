@@ -1,10 +1,24 @@
 # Změny
 
-## Nevydané změny po 0.7.0
+## 0.8.0 – místní sestavení
+
+- Linux s místním přístupem přes pkexec používá jedno ověření do odpojení nebo hodiny nečinnosti. Heslo správce se neukládá.
+- Přehled a detail spojení zahrnují vlastní monitor Harboru. Detail rozlišuje ID a adresu klienta, samostatně zobrazuje celkový a filtrovaný počet. Vlastní spojení nelze ukončit.
+- Windows x64 přidává instalátor MSI, místní služby a události, trvalou konfiguraci, denní zálohy v Plánovači úloh a kontrolované předání aktualizace Windows Installeru.
+
+- [Windows x64](docs/WINDOWS.md) má přenosný ZIP s desktopem a TUI,
+  podporu Správce pověření a ochranu souborů pomocí oprávnění NTFS.
+- Zálohy nyní zachovají řádky tabulek tvořených výhradně generovanými
+  sloupci. Staré archivy takových tabulek vytvořte znovu ze zdroje.
+  Chybu při čtení adresáře oba klienti i CLI ohlásí.
+- Uložené heslo se použije pouze pro shodný účet, přenos, TLS a cestu CA.
+  Změna těchto údajů u profilu se zapamatovaným heslem změní ID.
+  Znovu zadejte heslo a vytvořte plán záloh pro nový profil.
+- Desktop už nenabízí příliš široké vzorové pravidlo sudo.
 
 - Desktop i TUI ukazují běžící verzi, porovnají ji s nejnovějším vydáním na
   GitHubu (koncepty se přeskočí) a při vyšší verzi nabídnou aktualizaci.
-  Instalace použije odpovídající balíček DEB nebo RPM a začne až po potvrzení.
+  Instalace použije podle platformy DEB, RPM nebo MSI a začne až po potvrzení.
 
 ## 0.7.0
 

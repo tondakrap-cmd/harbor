@@ -4,6 +4,10 @@
 //! Every command is a fixed program with arguments; values from the user or the server
 //! are validated and, over SSH, quoted for the remote shell. SSH runs in batch mode
 //! (keys / agent only) so it can never hang on a password prompt.
+#[cfg(target_os = "linux")]
+pub(crate) mod admin;
+#[cfg(windows)]
+mod windows;
 use crate::*;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -38,9 +42,9 @@ pub enum Elevation {
 impl Elevation {
     pub fn label(self) -> &'static str {
         match self {
-            Self::None => "žádné (root nebo vlastní práva)",
+            Self::None => "vlastní oprávnění",
             Self::Sudo => "sudo bez hesla",
-            Self::Pkexec => "pkexec (heslo v okně, jen lokálně)",
+            Self::Pkexec => "pkexec (lokálně, hodina nečinnosti)",
         }
     }
 }
@@ -69,6 +73,19 @@ impl HostSettings {
         self.access != HostAccess::None
     }
     pub fn validate(&self) -> Result<()> {
+        #[cfg(windows)]
+        if matches!(self.access, HostAccess::Local) {
+            unit(&self.service)?;
+            if self.elevation != Elevation::None {
+                return Err(Error::Validation(
+                    "Místní služba Windows používá práva přihlášeného uživatele (NONE).".into(),
+                ));
+            }
+            if !self.config_dir.is_empty() {
+                windows::local_path(&self.config_dir)?;
+            }
+            return Ok(());
+        }
         if let HostAccess::Ssh { target, port } = &self.access {
             let valid = !target.is_empty()
                 && !target.starts_with('-')
@@ -209,6 +226,11 @@ impl Host {
             }
             HostAccess::None => unreachable!("checked in new"),
         };
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
         command
             .stdin(if stdin.is_some() {
                 Stdio::piped()
@@ -305,6 +327,10 @@ impl Host {
         )))
     }
     pub fn status(&self, datadir: &str) -> Result<ServiceStatus> {
+        #[cfg(windows)]
+        if self.settings.access == HostAccess::Local {
+            return windows::status(&self.settings.service, datadir);
+        }
         let service = unit(&self.settings.service)?;
         let text = self.check(
             &[
@@ -347,12 +373,20 @@ impl Host {
         Ok(status)
     }
     pub fn control(&self, action: ServiceAction) -> Result<String> {
+        #[cfg(windows)]
+        if self.settings.access == HostAccess::Local {
+            return windows::control(&self.settings.service, action);
+        }
         let service = unit(&self.settings.service)?;
         self.check(&["systemctl", action.verb(), service], true, None)?;
         Ok(format!("Služba {service}: {} provedeno.", action.label()))
     }
     /// The last `lines` lines of the service journal or of a log file.
     pub fn logs(&self, source: &LogSource, lines: u32) -> Result<Vec<String>> {
+        #[cfg(windows)]
+        if self.settings.access == HostAccess::Local {
+            return windows::logs(&self.settings.service, source, lines);
+        }
         let count = lines.clamp(10, 5000).to_string();
         let text = match source {
             LogSource::Journal => {
@@ -397,6 +431,10 @@ impl Host {
         ))
     }
     pub fn read_config(&self) -> Result<HarborConfig> {
+        #[cfg(windows)]
+        if self.settings.access == HostAccess::Local {
+            return windows::config(&self.settings.config_dir);
+        }
         let dir = self.config_dir()?;
         let file = format!("{dir}/{HARBOR_CONFIG_FILE}");
         let exists = self.run(&["test", "-f", &file], false, None)?.status == 0;
@@ -419,6 +457,10 @@ impl Host {
         entries: &[(String, String)],
         profile: &str,
     ) -> Result<HarborConfig> {
+        #[cfg(windows)]
+        if self.settings.access == HostAccess::Local {
+            return windows::write(&self.settings.config_dir, entries, profile);
+        }
         let current = self.read_config()?;
         let text = render_config(entries, profile)?;
         if let Some(binary) = self.server_binary()? {
@@ -464,16 +506,30 @@ impl Host {
             result?;
         }
         if current.exists {
-            let backup = format!("{}.harbor-{}.bak", current.path, compact_stamp());
+            let backup = format!(
+                "{}.harbor-{}-{}.bak",
+                current.path,
+                compact_stamp(),
+                new_profile_id()
+            );
             self.check(&["cp", "-p", &current.path, &backup], true, None)?;
         }
-        let staged = format!("{}.harbor-new", current.path);
-        self.check(&["tee", &staged], true, Some(text.as_bytes()))?;
-        self.check(&["mv", "-f", &staged, &current.path], true, None)?;
+        let staged = format!("{}.harbor-{}.tmp", current.path, new_profile_id());
+        let saved = self
+            .check(&["tee", &staged], true, Some(text.as_bytes()))
+            .and_then(|_| self.check(&["mv", "-f", &staged, &current.path], true, None));
+        if let Err(e) = saved {
+            let _ = self.run(&["rm", "-f", &staged], true, None);
+            return Err(e);
+        }
         self.read_config()
     }
     /// The last 30 MB of the slow query log, aggregated by statement shape.
     pub fn slow_log(&self, file: &str) -> Result<Vec<StatementStat>> {
+        #[cfg(windows)]
+        if self.settings.access == HostAccess::Local {
+            return Ok(aggregate_slow_log(&windows::tail(file)?));
+        }
         let text = self.check(&["tail", "-c", "30000000", path(file)?], true, None)?;
         Ok(aggregate_slow_log(&text))
     }
@@ -517,7 +573,7 @@ fn compact_stamp() -> String {
         .collect()
 }
 pub const HARBOR_CONFIG_FILE: &str = "zz-harbor.cnf";
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServiceAction {
     Start,
     Stop,
@@ -539,12 +595,12 @@ impl ServiceAction {
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LogSource {
     Journal,
     File(String),
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Disk {
     pub mount: String,
     pub total_kib: u64,
@@ -556,7 +612,7 @@ impl Disk {
         self.used_kib * 100 / self.total_kib.max(1)
     }
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceStatus {
     pub unit: String,
     pub description: String,
@@ -575,7 +631,7 @@ impl ServiceStatus {
         self.active == "active"
     }
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarborConfig {
     pub path: String,
     pub exists: bool,
@@ -633,7 +689,7 @@ pub fn render_config(entries: &[(String, String)], profile: &str) -> Result<Stri
          # Ruční úpravy tohoto souboru Harbor přepíše; jiné soubory konfigurace nemění.\n\
          # Předchozí verze: {HARBOR_CONFIG_FILE}.harbor-<čas>.bak ve stejném adresáři.\n\
          [mariadb]\n",
-        profile.replace('\n', " "),
+        profile.replace(['\n', '\r'], " "),
         utc_timestamp(std::time::SystemTime::now())
     );
     for (name, value) in entries {
@@ -645,6 +701,7 @@ pub fn render_config(entries: &[(String, String)], profile: &str) -> Result<Stri
 
 // ---------------------------------------------------------------- background worker
 
+#[derive(Serialize, Deserialize)]
 pub enum HostRequest {
     Status {
         datadir: String,
@@ -664,6 +721,7 @@ pub enum HostRequest {
         path: String,
     },
 }
+#[derive(Serialize, Deserialize)]
 pub enum HostResponse {
     Status(ServiceStatus),
     Controlled(String),
@@ -686,7 +744,7 @@ pub struct HostWorker {
 }
 impl HostWorker {
     pub(crate) fn for_session(profile: &Profile, demo: bool, generation: u64) -> Self {
-        let mut worker = Self::new(profile.host.clone(), demo);
+        let mut worker = Self::spawn(profile.host.clone(), demo, profile.read_only);
         worker.origin = Some((generation, profile.clone()));
         worker
     }
@@ -716,14 +774,24 @@ impl HostWorker {
     }
 
     pub fn new(settings: HostSettings, demo: bool) -> Self {
+        Self::spawn(settings, demo, false)
+    }
+    fn spawn(settings: HostSettings, demo: bool, read_only: bool) -> Self {
         let (tx, requests) = mpsc::channel::<(u64, HostRequest)>();
         let (results, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut fake = demo.then(DemoHost::default);
             let host = if demo { None } else { Host::new(settings).ok() };
+            #[cfg(target_os = "linux")]
+            let mut session = admin::Session::default();
             while let Ok((id, request)) = requests.recv() {
                 let result = match (&host, &mut fake) {
                     (_, Some(fake)) => fake.handle(request),
+                    (Some(_), None) if read_only && matches!(request, HostRequest::Control(_) | HostRequest::WriteConfig{..}) => Err(Error::Permission),
+                    #[cfg(target_os = "linux")]
+                    (Some(host), None) if host.settings.elevation == Elevation::Pkexec
+                        && !matches!(request, HostRequest::Status { .. }) =>
+                            session.request(&host.settings, read_only, request),
                     (Some(host), None) => handle(host, request),
                     (None, None) => Err(Error::Validation(
                         "Profil nemá nastavený přístup k hostiteli (Připojení → Přístup k serveru).".into(),
