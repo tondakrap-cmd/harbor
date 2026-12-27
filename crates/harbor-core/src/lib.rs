@@ -36,8 +36,9 @@ pub use model::*;
 pub use sql::preview;
 pub use triage::{Incident, IncidentTarget, Triage};
 pub use update::{
-    check_for_update, compare_versions, detect_package_kind_from, install_update,
-    parse_releases_json, verify_checksum, GithubReleaseLookup, PackageKind, Product, Release,
-    ReleaseAsset, ReleaseLookup, StaticReleaseLookup, UpdateDecision, UpdateOffer, UpdateSession,
+    check_for_update, compare_versions, create_private_dir, detect_package_kind_from,
+    install_update, parse_releases_json, stage_package, stage_package_in, verify_checksum,
+    GithubReleaseLookup, PackageKind, Product, Release, ReleaseAsset, ReleaseLookup, StagedPackage,
+    StaticReleaseLookup, UpdateDecision, UpdateOffer, UpdateSession,
 };
 pub use worker::{Operation, OperationKind, Response, Session, Worker};

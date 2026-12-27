@@ -1,6 +1,6 @@
 use harbor_core::*;
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
 
 fn asset(name: &str) -> ReleaseAsset {
     ReleaseAsset {
@@ -195,4 +195,38 @@ fn update_session_uses_the_lookup_double_without_network() {
     }
     assert!(!session.busy);
     assert!(session.message.contains("0.7.0") || session.message.contains("aktuální"));
+}
+
+#[test]
+fn staging_rejects_an_existing_directory_and_keeps_owner_only_permissions() {
+    let parent =
+        std::env::temp_dir().join(format!("harbor-update-stage-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&parent);
+    fs::create_dir(&parent).unwrap();
+
+    let taken = parent.join("harbor-update-taken");
+    fs::create_dir(&taken).unwrap();
+    let error = create_private_dir(&taken).unwrap_err().to_string();
+    assert!(error.contains("už existuje"), "{error}");
+    assert!(taken.is_dir(), "existing directory must stay untouched");
+
+    let staged = stage_package_in(&parent, "harbor_9.9.9-1_amd64.deb", b"pkg").unwrap();
+    let dir_mode = fs::metadata(staged.dir()).unwrap().permissions().mode() & 0o777;
+    let file_mode = fs::metadata(staged.package()).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700);
+    assert_eq!(file_mode, 0o600);
+    assert_eq!(fs::read(staged.package()).unwrap(), b"pkg");
+    assert_ne!(
+        staged.dir().file_name().unwrap().to_string_lossy(),
+        format!("harbor-update-{}", std::process::id()),
+        "staging directory must not use the predictable pid-only name"
+    );
+
+    let traversal = stage_package_in(&parent, "../escape.deb", b"pkg")
+        .unwrap_err()
+        .to_string();
+    assert!(traversal.contains("Neplatný název balíčku"), "{traversal}");
+
+    drop(staged);
+    let _ = fs::remove_dir_all(&parent);
 }

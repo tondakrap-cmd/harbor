@@ -5,10 +5,11 @@ use crate::*;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    fs,
+    fs::{self, OpenOptions},
     io::{Read, Write},
     net::{TcpStream, ToSocketAddrs},
-    path::Path,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
     process::Command,
     sync::{
         mpsc::{self, Receiver, TryRecvError},
@@ -391,19 +392,131 @@ pub fn install_update(lookup: &dyn ReleaseLookup, offer: &UpdateOffer) -> Result
         let sums = lookup.download(&checksums.url, MAX_JSON)?;
         verify_checksum(&package.name, &bytes, &sums)?;
     }
-    let dir = std::env::temp_dir().join(format!("harbor-update-{}", std::process::id()));
-    fs::create_dir_all(&dir)
-        .map_err(|e| Error::File(format!("nelze vytvořit {}: {e}", dir.display())))?;
-    let path = dir.join(&package.name);
-    fs::write(&path, &bytes)
-        .map_err(|e| Error::File(format!("nelze uložit {}: {e}", path.display())))?;
-    install_package(kind, &path)?;
-    let _ = fs::remove_file(&path);
-    let _ = fs::remove_dir(&dir);
+    let staged = stage_package(&package.name, &bytes)?;
+    let installed = install_package(kind, staged.package());
+    staged.cleanup();
+    installed?;
     Ok(format!(
         "Harbor {} je nainstalován. Ukončete aplikaci a spusťte ji znovu.",
         offer.latest
     ))
+}
+
+/// Exclusive owner-only directory for one update package.
+#[derive(Debug)]
+pub struct StagedPackage {
+    dir: PathBuf,
+    path: PathBuf,
+}
+impl StagedPackage {
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+    pub fn package(&self) -> &Path {
+        &self.path
+    }
+    fn cleanup(&self) {
+        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_dir(&self.dir);
+    }
+}
+impl Drop for StagedPackage {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// Create a fresh private directory and write `bytes` as `name`. An existing path is rejected.
+pub fn stage_package(name: &str, bytes: &[u8]) -> Result<StagedPackage> {
+    stage_package_in(&std::env::temp_dir(), name, bytes)
+}
+
+pub fn stage_package_in(parent: &Path, name: &str, bytes: &[u8]) -> Result<StagedPackage> {
+    let name = package_file_name(name)?;
+    let dir = fresh_private_dir(parent)?;
+    let path = dir.join(name);
+    let write = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut file| file.write_all(bytes).and_then(|_| file.sync_all()));
+    if let Err(error) = write {
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir(&dir);
+        return Err(Error::File(format!(
+            "nelze uložit {}: {error}",
+            path.display()
+        )));
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir(&dir);
+        Error::File(format!("nelze nastavit práva {}: {e}", path.display()))
+    })?;
+    Ok(StagedPackage { dir, path })
+}
+
+/// Create `path` exclusively with mode 0700. An existing file or directory is rejected.
+pub fn create_private_dir(path: &Path) -> Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                let _ = fs::remove_dir(path);
+                Error::File(format!("nelze nastavit práva {}: {e}", path.display()))
+            })?;
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(Error::File(
+            format!("cesta {} už existuje.", path.display()),
+        )),
+        Err(error) => Err(Error::File(format!(
+            "nelze vytvořit {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn fresh_private_dir(parent: &Path) -> Result<PathBuf> {
+    for _ in 0..8 {
+        let dir = parent.join(format!(
+            "harbor-update-{}-{}",
+            std::process::id(),
+            random_suffix()?
+        ));
+        match create_private_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(Error::File(message)) if message.contains("už existuje") => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(Error::File(
+        "nelze vytvořit soukromý adresář pro balíček aktualizace.".into(),
+    ))
+}
+
+fn random_suffix() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|e| Error::File(format!("nelze získat náhodné jméno adresáře: {e}")))?;
+    Ok(hex(&bytes))
+}
+
+fn package_file_name(name: &str) -> Result<&str> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(Error::Validation(format!(
+            "Neplatný název balíčku {}.",
+            safe_text(name)
+        )));
+    }
+    Ok(name)
 }
 
 pub fn verify_checksum(name: &str, bytes: &[u8], sums: &[u8]) -> Result<()> {
