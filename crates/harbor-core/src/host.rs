@@ -682,6 +682,7 @@ pub struct HostWorker {
     status_requested: Option<Instant>,
     verified_status: Option<(Instant, ServiceStatus)>,
     pub busy: bool,
+    pub write: bool,
 }
 impl HostWorker {
     pub(crate) fn for_session(profile: &Profile, demo: bool, generation: u64) -> Self {
@@ -741,6 +742,7 @@ impl HostWorker {
             status_requested: None,
             verified_status: None,
             busy: false,
+            write: false,
         }
     }
     pub fn send(&mut self, request: HostRequest) -> bool {
@@ -755,13 +757,21 @@ impl HostWorker {
         }
         self.status_requested = matches!(request, HostRequest::Status { .. }).then(Instant::now);
         self.generation += 1;
+        self.write = matches!(
+            request,
+            HostRequest::Control(_) | HostRequest::WriteConfig { .. }
+        );
         self.busy = self.tx.send((self.generation, request)).is_ok();
+        if !self.busy {
+            self.write = false;
+        }
         self.busy
     }
     pub fn poll(&mut self) -> Option<Result<HostResponse>> {
         match self.rx.try_recv() {
             Ok((id, result)) if id == self.generation => {
                 self.busy = false;
+                self.write = false;
                 if let Some(at) = self.status_requested.take() {
                     if let Ok(HostResponse::Status(status)) = &result {
                         self.verified_status = Some((at, status.clone()));
@@ -775,6 +785,7 @@ impl HostWorker {
                 self.verified_status = None;
                 if self.busy {
                     self.busy = false;
+                    self.write = false;
                     Some(Err(Error::Worker))
                 } else {
                     None

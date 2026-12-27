@@ -959,17 +959,23 @@ async fn dump_rows(
     table: &str,
     r: &Reporter,
 ) -> Result<u64> {
-    let columns: Vec<(String, String)> = sqlx::query_as(
-        "SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND IS_GENERATED='NEVER' ORDER BY ORDINAL_POSITION",
+    let listed: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT COLUMN_NAME, DATA_TYPE, IS_GENERATED FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION",
     )
     .bind(database)
     .bind(table)
     .fetch_all(&mut *conn)
     .await?;
     out.record("COLUMNS", table);
-    for (name, kind) in &columns {
+    for (name, kind, generated) in &listed {
         out.record(kind, name);
+        out.record("GENERATED", generated);
     }
+    let columns: Vec<(String, String)> = listed
+        .into_iter()
+        .filter(|(_, _, generated)| generated == "NEVER")
+        .map(|(name, kind, _)| (name, kind))
+        .collect();
     if columns.is_empty() {
         return Ok(0);
     }
@@ -1152,6 +1158,7 @@ struct SqlStats {
     largest: u64,
     events: u64,
     has_definer: bool,
+    rows: u64,
 }
 /// Recomputes the checksum of one database file and parses it into statements.
 fn verify_entry(
@@ -1201,6 +1208,7 @@ fn verify_entry(
             )));
         }
         tables += u64::from(statement.starts_with("CREATE TABLE "));
+        stats.rows += insert_row_count(&statement)?;
         footer = statement == "/*!40014 SET UNIQUE_CHECKS=1 */";
         if statements.consumed - last >= 65536 {
             r.advance(statements.consumed - last);
@@ -1222,8 +1230,71 @@ fn verify_entry(
             safe_text(&entry.file)
         )));
     }
+    if stats.rows != entry.rows || (entry.rows > 0 && stats.rows == 0) {
+        return Err(Error::File(format!(
+            "Počet řádků v {} neodpovídá manifestu (SQL {}, manifest {}).",
+            safe_text(&entry.file),
+            stats.rows,
+            entry.rows
+        )));
+    }
     r.advance(entry.bytes - last);
     Ok(stats)
+}
+/// Counts Harbor INSERT tuples so a tampered manifest cannot pass verification
+/// and then fail only after DROP DATABASE.
+fn insert_row_count(statement: &str) -> Result<u64> {
+    let Some(rest) = statement.strip_prefix("INSERT INTO ") else {
+        return Ok(0);
+    };
+    let Some(values) = rest.find(" VALUES") else {
+        return Err(Error::File("INSERT v záloze nemá klauzuli VALUES.".into()));
+    };
+    let sql = rest[values + " VALUES".len()..].trim_start();
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut rows = 0u64;
+    let mut depth = 0i32;
+    let mut quote = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if q == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'(' => {
+                if depth == 0 {
+                    rows += 1;
+                }
+                depth += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(Error::File("INSERT v záloze má poškozené VALUES.".into()));
+                }
+            }
+            _ => (),
+        }
+        i += 1;
+    }
+    if quote.is_some() || depth != 0 || rows == 0 {
+        return Err(Error::File("INSERT v záloze má poškozené VALUES.".into()));
+    }
+    Ok(rows)
 }
 struct HashingReader<'a> {
     inner: &'a mut dyn Read,
@@ -1690,19 +1761,21 @@ pub fn backup_file_name(profile: &str, at: SystemTime) -> String {
 /// Keep at least `keep` backups of the newest pinned source and selection.
 /// Historical archives lacking identity metadata never count towards retention.
 pub fn prune_backups(dir: &Path, profile: &str, keep: usize) -> Result<Vec<PathBuf>> {
-    Ok(prune_matching(dir, profile, keep, None)?.0)
+    Ok(prune_matching(dir, profile, keep, None, None)?.0)
 }
 pub(crate) fn prune_after_backup(
     dir: &Path,
     profile: &Profile,
     keep: usize,
     current: &Path,
+    encryption: Option<Secret>,
 ) -> Result<(Vec<PathBuf>, Option<&'static str>)> {
     prune_matching(
         dir,
         &profile.name,
         keep,
         Some((current, profile_pin(profile)?)),
+        encryption,
     )
 }
 fn prune_matching(
@@ -1710,6 +1783,7 @@ fn prune_matching(
     profile: &str,
     keep: usize,
     current: Option<(&Path, String)>,
+    encryption: Option<Secret>,
 ) -> Result<(Vec<PathBuf>, Option<&'static str>)> {
     let prefix = format!("{}-", slug(profile));
     let mut candidates: Vec<PathBuf> = fs::read_dir(dir)
@@ -1799,11 +1873,41 @@ fn prune_matching(
     if baseline.is_none() {
         return unverified();
     }
-    let removed: Vec<PathBuf> = ours.into_iter().skip(keep.max(1)).rev().collect();
+    let keep_n = keep.max(1);
+    if ours.len() > keep_n {
+        for path in ours.iter().take(keep_n) {
+            if let Some(reason) = retained_archive_problem(path, encryption.as_ref()) {
+                return Ok((Vec::new(), Some(reason)));
+            }
+        }
+    }
+    let removed: Vec<PathBuf> = ours.into_iter().skip(keep_n).rev().collect();
     for path in &removed {
         fs::remove_file(path).map_err(|e| file_error("mazání staré zálohy", e))?;
     }
     Ok((removed, None))
+}
+fn silent_reporter() -> Reporter {
+    Reporter {
+        state: Arc::new(Mutex::new(Progress::default())),
+        cancel: Arc::new(AtomicBool::new(false)),
+    }
+}
+fn retained_archive_problem(path: &Path, encryption: Option<&Secret>) -> Option<&'static str> {
+    let Ok(mut archive) = open_archive(path) else {
+        return Some("Nelze ověřit zálohy, které by zůstaly po promazání.");
+    };
+    let Ok(record) = record_from(&mut archive) else {
+        return Some("Nelze ověřit zálohy, které by zůstaly po promazání.");
+    };
+    if record.manifest.encrypted && encryption.is_none() {
+        return Some("Šifrovanou zálohu nelze před promazáním ověřit bez hesla.");
+    }
+    let encryption = encryption.cloned();
+    if verify(path, &encryption, &silent_reporter()).is_err() {
+        return Some("Starší záloha v limitu uchování neprošla ověřením obsahu.");
+    }
+    None
 }
 /// "2026-11-01T14:03:00Z" without a date library (civil-from-days).
 pub fn utc_timestamp(at: SystemTime) -> String {

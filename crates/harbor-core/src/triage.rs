@@ -67,7 +67,7 @@ pub(crate) struct Counters {
     pub deadlocks: Option<u64>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Signals {
     pub counters: Counters,
     pub running: Option<u64>,
@@ -267,7 +267,7 @@ impl Triage {
         let Some((at, old)) = previous.filter(|(at, old)| {
             old.source == c.source
                 && old.uptime <= c.uptime
-                && matches!((old.since_flush, c.since_flush), (Some(a), Some(b)) if a <= b)
+                && same_flush_interval(*old, c)
                 && now.saturating_duration_since(*at).as_millis() >= 500
         }) else {
             self.gaps
@@ -384,6 +384,17 @@ impl Triage {
                 );
             }
         }
+    }
+}
+
+fn same_flush_interval(old: Counters, new: Counters) -> bool {
+    match (old.since_flush, new.since_flush) {
+        (Some(a), Some(b)) if a <= b => {
+            let old_reset = old.uptime.saturating_sub(a);
+            let new_reset = new.uptime.saturating_sub(b);
+            old_reset.abs_diff(new_reset) <= 2
+        }
+        _ => false,
     }
 }
 
@@ -569,6 +580,26 @@ mod tests {
         assert!(Triage::assess(&s, &m, None, Instant::now())
             .slow_per_min
             .is_none());
+        let mut first = metrics();
+        first.counters.uptime = 600;
+        first.counters.since_flush = Some(2);
+        first.counters.slow = Some(3);
+        let mut second = metrics();
+        second.counters.uptime = 610;
+        second.counters.since_flush = Some(8);
+        second.counters.slow = Some(4);
+        let at = Instant::now();
+        let shifted = Triage::assess(
+            &s,
+            &second,
+            Some((at, first.counters)),
+            at + Duration::from_secs(10),
+        );
+        assert!(shifted.slow_per_min.is_none());
+        assert!(shifted
+            .gaps
+            .iter()
+            .any(|gap| gap.contains("dva srovnatelné snímky")));
     }
 
     #[test]

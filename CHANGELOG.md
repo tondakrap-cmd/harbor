@@ -22,6 +22,9 @@
   naplněním, soukromým socketem a samostatnou konfigurací.
 - [Balíčky](docs/VALIDATION.md): společné určení verze a revize, kontrola
   rozbalených DEB v CI a zkouška upgradu ze syntetické revize 0.
+- Opravy z review: nesoulad počtu řádků se odmítne před smazáním cíle, záloha
+  neběží souběžně s obnovou, `--keep` ověřuje archivy v limitu a započte
+  generované sloupce, TUI čeká na zápisy před ukončením.
 
 ## 0.6.1
 

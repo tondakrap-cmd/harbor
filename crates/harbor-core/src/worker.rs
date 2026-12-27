@@ -253,6 +253,11 @@ impl Worker {
         {
             return Err(Box::new(operation));
         }
+        if matches!(&operation, Operation::StartJob(spec) if spec.needs_server())
+            && !matches!(self.restore, RestorePhase::Idle)
+        {
+            return Err(Box::new(operation));
+        }
         if switch {
             self.generation += 1;
             self.profile = match &operation {
@@ -593,6 +598,9 @@ pub struct Session {
     pub error_at: Instant,
     pub test_result: Option<String>,
     pub test_result_at: Instant,
+    test_seq: u64,
+    latest_test: u64,
+    outstanding_tests: VecDeque<u64>,
     pub status: String,
     pub stale: bool,
     pub history: VecDeque<f64>,
@@ -640,6 +648,9 @@ impl Default for Session {
             error_at: Instant::now(),
             test_result: None,
             test_result_at: Instant::now(),
+            test_seq: 0,
+            latest_test: 0,
+            outstanding_tests: VecDeque::new(),
             status: "Odpojeno".into(),
             stale: false,
             history: VecDeque::new(),
@@ -724,6 +735,35 @@ impl Session {
     /// Includes the handoff, replay, and the first successful refresh after replay.
     pub fn restore_blocks_writes(&self) -> bool {
         !matches!(self.worker.restore, RestorePhase::Idle)
+    }
+    pub fn write_in_flight(&self) -> bool {
+        self.worker.write_in_flight
+    }
+    /// Apply, write console, host changes, restore, or a backup still in flight.
+    /// Periodic reads and local Verify do not count.
+    pub fn has_unfinished_writes(&self) -> bool {
+        self.write_in_flight()
+            || self.restore_blocks_writes()
+            || self
+                .console
+                .as_ref()
+                .is_some_and(|job| job.running() && job.write)
+            || self
+                .host
+                .as_ref()
+                .is_some_and(|host| host.busy && host.write)
+            || self
+                .tracked_jobs
+                .iter()
+                .any(|tracked| !tracked.job.finished() && tracked.job.title.starts_with("Záloha"))
+    }
+    fn server_job_blocks(&self) -> bool {
+        self.restore_blocks_writes()
+            || self.worker.starting_jobs > 0
+            || self
+                .tracked_jobs
+                .iter()
+                .any(|tracked| !tracked.job.finished() && !tracked.job.title.starts_with("Ověření"))
     }
     fn write_guard(&self) -> Result<()> {
         if self.read_only() {
@@ -893,6 +933,25 @@ impl Session {
         self.test_result = Some(message);
         self.test_result_at = Instant::now();
     }
+    fn begin_connection_test(&mut self) {
+        self.test_seq += 1;
+        self.latest_test = self.test_seq;
+        if self.worker.busy || !self.outstanding_tests.is_empty() {
+            self.outstanding_tests.truncate(1);
+        } else {
+            self.outstanding_tests.clear();
+        }
+        self.outstanding_tests.push_back(self.latest_test);
+        self.test_result = None;
+    }
+    fn finish_connection_test(&mut self, message: String) {
+        let Some(id) = self.outstanding_tests.pop_front() else {
+            return;
+        };
+        if id == self.latest_test {
+            self.set_test_result(message);
+        }
+    }
     /// True while a user read waits for the running operation to finish.
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
@@ -912,6 +971,16 @@ impl Session {
         if !self.error_is_connectivity {
             self.error = None;
         }
+        if let Operation::StartJob(spec) = &operation {
+            if spec.needs_server() && self.server_job_blocks() {
+                self.set_error(
+                    "Před další zálohou nebo obnovou vyčkejte na dokončení úlohy a nový snímek."
+                        .into(),
+                    false,
+                );
+                return false;
+            }
+        }
         if operation.writes() {
             if let Err(error) = self.write_guard() {
                 self.set_error(error.to_string(), self.stale);
@@ -925,6 +994,9 @@ impl Session {
             }
         }
         let kind = operation.kind();
+        if kind == OperationKind::TestConnection {
+            self.begin_connection_test();
+        }
         match &operation {
             Operation::Tables(database) => {
                 if self.tables_for.as_ref() != Some(database) {
@@ -983,6 +1055,7 @@ impl Session {
             self.profile = Some(profile);
             self.error = None;
             self.test_result = None;
+            self.outstanding_tests.clear();
             self.pending.clear();
             self.status = "Připojuji…".into();
         } else {
@@ -1018,7 +1091,7 @@ impl Session {
         match kind {
             // A worker-level timeout of a test is still just a test result.
             OperationKind::TestConnection => {
-                self.set_test_result(format!("Test spojení selhal: {error}"));
+                self.finish_connection_test(format!("Test spojení selhal: {error}"));
                 return;
             }
             OperationKind::Tables => self.database = None,
@@ -1093,10 +1166,12 @@ impl Session {
                         self.failed(kind, error);
                     }
                 }
-                Ok(Response::ConnectionTested(result)) => self.set_test_result(match result {
-                    Ok(()) => "Test spojení uspěl.".into(),
-                    Err(error) => format!("Test spojení selhal: {error}"),
-                }),
+                Ok(Response::ConnectionTested(result)) => {
+                    self.finish_connection_test(match result {
+                        Ok(()) => "Test spojení uspěl.".into(),
+                        Err(error) => format!("Test spojení selhal: {error}"),
+                    })
+                }
                 Ok(Response::Snapshot(snapshot)) => {
                     let now = Instant::now();
                     self.qps =
@@ -1559,5 +1634,98 @@ mod tests {
             .send(Operation::Apply(Change::ResetStatementStats)));
         assert!(session.start_job(JobSpec::Preflight(request)));
         assert!(session.error.is_none());
+    }
+
+    fn backup_spec() -> JobSpec {
+        JobSpec::Backup(BackupRequest {
+            profile: "demo".into(),
+            databases: vec!["commerce".into()],
+            path: "backup-during-restore.zip".into(),
+            encryption: None,
+        })
+    }
+
+    #[test]
+    fn backup_and_restore_refuse_each_other_until_a_fresh_snapshot() {
+        let mut session = Session::default();
+        session.connect(Profile::default(), Secret::default(), true);
+        settle(&mut session);
+
+        let restore_job = crate::backup::spawn(JobSpec::Restore(restore()), None);
+        session.worker.restore = RestorePhase::Running(restore_job.clone());
+        session.register_job(
+            restore_job.clone(),
+            session.worker.generation(),
+            session.profile.clone(),
+        );
+        assert!(!session.worker.busy);
+        assert!(!session.start_job(backup_spec()));
+        assert!(session.start_job(JobSpec::Verify {
+            path: "missing.zip".into(),
+            encryption: None,
+        }));
+        restore_job.cancel();
+        let _ = restore_job.wait(|_| {});
+        settle(&mut session);
+
+        let backup = crate::backup::spawn(backup_spec(), None);
+        session.register_job(
+            backup.clone(),
+            session.worker.generation(),
+            session.profile.clone(),
+        );
+        assert!(!session.start_job(JobSpec::Restore(restore())));
+        backup.cancel();
+        let _ = backup.wait(|_| {});
+        settle(&mut session);
+        assert!(session.start_job(backup_spec()) || session.error.is_some());
+    }
+
+    #[test]
+    fn connection_test_result_belongs_to_the_latest_request() {
+        let mut session = Session::default();
+        let socket = std::env::var("HARBOR_TEST_SOCKET").unwrap_or_else(|_| {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.test-data/dev-db/mariadb.sock")
+                .display()
+                .to_string()
+        });
+        if !std::path::Path::new(&socket).exists() {
+            return;
+        }
+        let user = std::env::var("USER").unwrap_or_else(|_| "ubuntu".into());
+        let good = Profile {
+            name: "A".into(),
+            user: user.clone(),
+            transport: Transport::Unix {
+                path: socket.clone(),
+            },
+            ..Default::default()
+        };
+        let bad = Profile {
+            name: "B".into(),
+            user: "harbor_missing_user".into(),
+            transport: Transport::Unix { path: socket },
+            ..Default::default()
+        };
+        assert!(session.request(Operation::TestConnection {
+            profile: good,
+            password: Secret::default(),
+        }));
+        assert!(session.request(Operation::TestConnection {
+            profile: bad,
+            password: Secret::default(),
+        }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.test_result.is_none() && Instant::now() < deadline {
+            session.tick(300);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let result = session.test_result.clone().unwrap_or_default();
+        assert!(
+            result.contains("selhal"),
+            "stale success from A must not win: {result}"
+        );
+        assert!(!result.contains("uspěl"), "{result}");
     }
 }

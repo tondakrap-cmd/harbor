@@ -405,6 +405,16 @@ impl App {
     pub(super) fn focus_thread(&mut self, id: u64) {
         self.filters[PROCESSES].clear();
         self.reset_cursor();
+        if self.locks_view
+            && !self.transactions().iter().any(|t| t.thread == id)
+            && self
+                .session
+                .locks
+                .as_ref()
+                .is_some_and(|report| report.metadata_waits.iter().any(|wait| wait.thread == id))
+        {
+            self.locks_view = false;
+        }
         let key = RowKey::Process(id);
         if let Some(index) = self.row_keys().iter().position(|k| *k == key) {
             self.selected = index;

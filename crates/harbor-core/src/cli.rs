@@ -340,7 +340,8 @@ fn backup(options: &Options) -> Result<String> {
     )?;
     let mut message = wait(&job)?;
     if let Some(keep) = options.keep {
-        let (removed, skipped) = backup::prune_after_backup(&dir, &profile, keep, &path)?;
+        let (removed, skipped) =
+            backup::prune_after_backup(&dir, &profile, keep, &path, options.encryption()?)?;
         if let Some(reason) = skipped {
             message.push_str(&format!(" Staré zálohy nesmazány: {reason}"));
         }

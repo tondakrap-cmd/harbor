@@ -16,6 +16,7 @@ use std::{
 pub struct ConsoleJob {
     pub statement: String,
     pub started: Instant,
+    pub write: bool,
     state: Arc<Mutex<Option<std::result::Result<QueryResult, String>>>>,
     connection_id: Arc<AtomicU64>,
     options: Option<MySqlConnectOptions>,
@@ -79,6 +80,7 @@ pub(crate) fn spawn(
     let job = ConsoleJob {
         statement: statement.clone(),
         started: Instant::now(),
+        write: kind == ConsoleKind::Write,
         state: Arc::new(Mutex::new(None)),
         connection_id: Arc::new(AtomicU64::new(0)),
         options: options.clone(),

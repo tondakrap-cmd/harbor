@@ -381,6 +381,39 @@ fn overview_drills_into_exact_threads_and_never_kills_by_lock_row_number() {
 }
 
 #[test]
+fn metadata_wait_focus_does_not_bounce_back_to_overview() {
+    let mut app = demo();
+    app.page = PROCESSES;
+    app.locks_view = true;
+    let snapshot = std::sync::Arc::make_mut(app.session.snapshot.as_mut().unwrap());
+    snapshot.processes.push(Process {
+        id: 7,
+        query_id: 1,
+        user: "commerce_app".into(),
+        host: "localhost".into(),
+        database: "commerce".into(),
+        command: "Query".into(),
+        seconds: 4,
+        state: "Waiting for table metadata lock".into(),
+        query: "ALTER TABLE orders ADD COLUMN x INT".into(),
+    });
+    app.session.locks = Some(LockReport {
+        transactions: vec![],
+        metadata_waits: vec![MetadataWait {
+            thread: 7,
+            seconds: 4,
+            database: "commerce".into(),
+            query: "ALTER TABLE orders ADD COLUMN x INT".into(),
+        }],
+        ..Default::default()
+    });
+    app.focus_thread(7);
+    assert_eq!(app.page, PROCESSES);
+    assert_eq!(app.selected_key, Some(RowKey::Process(7)));
+    assert!(!app.status_line().contains("už není v seznamu"));
+}
+
+#[test]
 fn replication_incident_follows_exact_channel_including_the_default() {
     let mut app = demo();
     for name in ["east", "", "gone"] {
@@ -453,6 +486,50 @@ fn quit_is_blocked_even_before_restore_job_arrives() {
     assert!(!app.quit);
     app.finish_jobs();
     assert!(!app.session.has_pending_jobs());
+    app.run(Action::Quit);
+    assert!(app.quit);
+}
+
+#[test]
+fn backup_start_is_refused_while_restore_waits_for_a_snapshot() {
+    let mut app = demo();
+    std::sync::Arc::make_mut(app.session.snapshot.as_mut().unwrap()).demo = false;
+    assert!(app.session.start_job(JobSpec::Restore(test_restore())));
+    assert!(app.session.restore_blocks_writes());
+    key(&mut app, K::Char('8'));
+    key(&mut app, K::Char('n'));
+    assert!(app.dialog.is_none());
+    assert!(
+        app.status_line().contains("obnov") || app.status_line().contains("úloh"),
+        "{}",
+        app.status_line()
+    );
+}
+
+#[test]
+fn quit_waits_for_apply_and_write_console_but_not_periodic_reads() {
+    let mut app = demo();
+    assert!(app.session.request(Operation::Refresh));
+    app.run(Action::Quit);
+    assert!(app.quit, "periodic reads must not block quit");
+
+    let mut app = demo();
+    assert!(app
+        .session
+        .request(Operation::Apply(Change::ResetStatementStats)));
+    app.run(Action::Quit);
+    assert!(!app.quit);
+    app.finish_jobs();
+    app.run(Action::Quit);
+    assert!(app.quit);
+
+    let mut app = demo();
+    app.session
+        .console("commerce", "DELETE FROM orders", true)
+        .unwrap();
+    app.run(Action::Quit);
+    assert!(!app.quit);
+    app.finish_jobs();
     app.run(Action::Quit);
     assert!(app.quit);
 }

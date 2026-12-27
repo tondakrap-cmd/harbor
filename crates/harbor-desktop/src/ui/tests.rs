@@ -295,6 +295,46 @@ fn profiles_are_saved_and_deleted_by_id_with_confirmation() {
     assert!(app.profile.id.is_empty());
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn connection_test_result_belongs_to_the_latest_form_request() {
+    let socket = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.test-data/dev-db/mariadb.sock");
+    if !socket.exists() {
+        return;
+    }
+    let ctx = egui::Context::default();
+    let mut app = Harbor::new(&ctx, false);
+    app.store = None;
+    let user = std::env::var("USER").unwrap_or_else(|_| "ubuntu".into());
+    app.profile = Profile {
+        name: "A".into(),
+        user: user.clone(),
+        transport: Transport::Unix {
+            path: socket.display().to_string(),
+        },
+        ..Default::default()
+    };
+    app.workspace.show_test = app.session.request(Operation::TestConnection {
+        profile: app.profile.clone(),
+        password: Secret::default(),
+    });
+    app.profile.name = "B".into();
+    app.profile.user = "harbor_missing_user".into();
+    app.session.test_result = None;
+    app.workspace.show_test = app.session.request(Operation::TestConnection {
+        profile: app.profile.clone(),
+        password: Secret::default(),
+    });
+    let start = std::time::Instant::now();
+    while app.session.test_result.is_none() && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+        frame(&ctx, &mut app);
+    }
+    let result = app.session.test_result.clone().unwrap_or_default();
+    assert!(result.contains("selhal"), "{result}");
+    assert!(!result.contains("uspěl"), "{result}");
+}
 fn settle(ctx: &egui::Context, app: &mut Harbor) {
     let start = std::time::Instant::now();
     frame(ctx, app);

@@ -809,9 +809,9 @@ impl App {
         self.session.next_wakeup(self.settings.refresh_seconds)
     }
     pub fn finish_jobs(&mut self) {
-        while self.session.has_pending_jobs() {
+        while self.session.has_pending_jobs() || self.session.has_unfinished_writes() {
             self.session.tick(300);
-            if self.session.has_pending_jobs() {
+            if self.session.has_pending_jobs() || self.session.has_unfinished_writes() {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
@@ -3321,8 +3321,8 @@ impl App {
             .then_some(db)
     }
     fn request_quit(&mut self) {
-        if self.session.has_pending_jobs() {
-            self.say("Úloha ještě běží. Počkejte na dokončení. Stav: 8 Zálohy.");
+        if self.session.has_pending_jobs() || self.session.has_unfinished_writes() {
+            self.say("Zápis ještě běží. Počkejte na dokončení.");
         } else {
             self.quit = true;
         }
@@ -3982,6 +3982,10 @@ impl App {
             Action::BackupStart => {
                 if self.session.snapshot.as_ref().is_none_or(|s| s.demo) {
                     self.say("Zálohovat lze jen připojený skutečný server (ne demo).");
+                    return;
+                }
+                if self.session.restore_blocks_writes() || self.session.has_pending_jobs() {
+                    self.say("Před zálohou vyčkejte na dokončení obnovy a nový snímek.");
                     return;
                 }
                 self.dialog = dialog(

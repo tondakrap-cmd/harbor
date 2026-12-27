@@ -92,6 +92,8 @@ fn manifest_and_sql_must_describe_the_same_backup() {
     assert!(verify().is_err());
     fixture(&path, "shop", |m| m.databases[0].tables = 3);
     assert!(verify().is_err());
+    fixture(&path, "shop", |m| m.databases[0].rows = 1);
+    assert!(verify().is_err());
     fixture(&path, "shop", |m| m.databases[0].sha256 = "0".repeat(64));
     assert!(verify().is_err());
     fixture(&path, "shop", |m| {
@@ -126,6 +128,89 @@ fn retention_preserves_foreign_files_and_different_database_selections() {
     assert!(prune_backups(&dir.0, "Prod", 2).unwrap().is_empty());
     assert!(file(4).is_symlink());
     assert!([1, 2, 3, 5, 6, 7].into_iter().all(|n| file(n).exists()));
+}
+
+fn pinned_fixture(path: &Path, name: &str) {
+    let sql = format!(
+        "CREATE DATABASE IF NOT EXISTS `{name}` CHARACTER SET `utf8mb4` COLLATE `utf8mb4_bin`;\n\
+         USE `{name}`;\n/*!40014 SET UNIQUE_CHECKS=1 */;\n"
+    );
+    let pin = "a".repeat(64);
+    let manifest = Manifest {
+        format: "harbor-backup".into(),
+        format_version: 1,
+        harbor_version: "0.6.1".into(),
+        server_version: "MariaDB".into(),
+        created_utc: "2026-01-01T00:00:00Z".into(),
+        profile: "Prod".into(),
+        encrypted: false,
+        consistent: true,
+        warnings: vec![],
+        databases: vec![ManifestDatabase {
+            name: name.into(),
+            file: "dump.sql".into(),
+            charset: "utf8mb4".into(),
+            collation: "utf8mb4_bin".into(),
+            sha256: format!("{:x}", Sha256::digest(sql.as_bytes())),
+            bytes: sql.len() as u64,
+            tables: 0,
+            rows: 0,
+            non_transactional: vec![],
+        }],
+    };
+    let mut record = serde_json::to_value(&manifest).unwrap();
+    record["retention"] = serde_json::json!({
+        "profile": pin,
+        "source": pin,
+        "selection": pin,
+        "coverage": pin,
+    });
+    let mut zip = ZipWriter::new(fs::File::create(path).unwrap());
+    zip.start_file("dump.sql", SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(sql.as_bytes()).unwrap();
+    zip.start_file("manifest.json", SimpleFileOptions::default())
+        .unwrap();
+    serde_json::to_writer(&mut zip, &record).unwrap();
+    zip.finish().unwrap();
+}
+
+#[test]
+fn prune_keeps_oldest_when_middle_archive_checksum_fails() {
+    let dir = TempDir::new("corrupt-keep");
+    let file = |n| dir.0.join(format!("prod-2026010{n}-000000.zip"));
+    pinned_fixture(&file(1), "shop");
+    pinned_fixture(&file(2), "shop");
+    pinned_fixture(&file(3), "shop");
+    let sql = {
+        let mut archive = zip::ZipArchive::new(fs::File::open(file(2)).unwrap()).unwrap();
+        let mut sql = Vec::new();
+        std::io::Read::read_to_end(&mut archive.by_name("dump.sql").unwrap(), &mut sql).unwrap();
+        sql
+    };
+    let mut damaged = sql.clone();
+    damaged[0] ^= 1;
+    // Recreate B with the original manifest so size and directory stay readable.
+    let manifest = {
+        let mut archive = zip::ZipArchive::new(fs::File::open(file(2)).unwrap()).unwrap();
+        let mut manifest = Vec::new();
+        std::io::Read::read_to_end(
+            &mut archive.by_name("manifest.json").unwrap(),
+            &mut manifest,
+        )
+        .unwrap();
+        manifest
+    };
+    let mut zip = ZipWriter::new(fs::File::create(file(2)).unwrap());
+    zip.start_file("dump.sql", SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(&damaged).unwrap();
+    zip.start_file("manifest.json", SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(&manifest).unwrap();
+    zip.finish().unwrap();
+    assert!(prune_backups(&dir.0, "Prod", 2).unwrap().is_empty());
+    assert!(file(1).exists() && file(2).exists() && file(3).exists());
 }
 
 #[test]
@@ -529,6 +614,104 @@ async fn encrypted_restore_preflight_never_changes_the_target() {
     assert_eq!(original, 2);
     sqlx::raw_sql("DROP DATABASE harbor_drill_dst; DROP DATABASE harbor_drill")
         .execute(&mut conn)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a guarded isolated MariaDB instance and HARBOR_TEST_SOCKET"]
+async fn replace_keeps_target_when_manifest_rows_disagree_with_sql() {
+    let (mut conn, _, profile) = isolated().await;
+    sqlx::raw_sql(
+        "DROP DATABASE IF EXISTS harbor_rows_dst;
+         CREATE DATABASE harbor_rows_dst;
+         CREATE TABLE harbor_rows_dst.sentinel(v INT);
+         INSERT INTO harbor_rows_dst.sentinel VALUES (42);",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let dir = TempDir::new("row-mismatch");
+    let path = dir.0.join("mismatch.zip");
+    fixture(&path, "shop", |m| m.databases[0].rows = 1);
+    let request = RestoreRequest {
+        path: path.clone(),
+        encryption: None,
+        database: "shop".into(),
+        target: "harbor_rows_dst".into(),
+        replace: true,
+    };
+    assert!(start_job(
+        JobSpec::Verify {
+            path: path.clone(),
+            encryption: None
+        },
+        None
+    )
+    .unwrap()
+    .wait(|_| ())
+    .is_err());
+    assert!(start_job(
+        JobSpec::Restore(request),
+        Some((&profile, Secret::default()))
+    )
+    .unwrap()
+    .wait(|_| ())
+    .is_err());
+    let kept: i32 = sqlx::query_scalar("SELECT v FROM harbor_rows_dst.sentinel")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    sqlx::raw_sql("DROP DATABASE harbor_rows_dst")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(kept, 42);
+}
+
+#[tokio::test]
+#[ignore = "requires a guarded isolated MariaDB instance and HARBOR_TEST_SOCKET"]
+async fn retention_stops_after_dropping_a_generated_column() {
+    let (mut admin, _, mut profile) = isolated().await;
+    sqlx::raw_sql(
+        "DROP DATABASE IF EXISTS harbor_generated;
+         CREATE DATABASE harbor_generated;
+         CREATE TABLE harbor_generated.t(
+            id INT PRIMARY KEY,
+            n INT,
+            doubled INT AS (n * 2) VIRTUAL
+         );",
+    )
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    profile.name = "Prod".into();
+    let dir = TempDir::new("generated");
+    let file = |n| dir.0.join(format!("prod-2000020{n}-000000.zip"));
+    let backup = |n| {
+        start_job(
+            JobSpec::Backup(BackupRequest {
+                profile: profile.name.clone(),
+                databases: vec!["harbor_generated".into()],
+                path: file(n),
+                encryption: None,
+            }),
+            Some((&profile, Secret::default())),
+        )
+        .unwrap()
+        .wait(|_| ())
+        .unwrap();
+    };
+    backup(1);
+    sqlx::raw_sql("ALTER TABLE harbor_generated.t DROP COLUMN doubled")
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    backup(2);
+    assert!(prune_backups(&dir.0, "Prod", 1).unwrap().is_empty());
+    assert!(file(1).exists() && file(2).exists());
+    sqlx::raw_sql("DROP DATABASE harbor_generated")
+        .execute(&mut admin)
         .await
         .unwrap();
 }

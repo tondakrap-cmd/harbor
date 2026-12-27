@@ -748,7 +748,7 @@ pub(super) const HELP: &[(&str, &str)] = &[
     ("v r F2 =", "Výkon, replikace, SQL, porovnání"),
     ("F3", "Profily • Shift+Tab → Připojit"),
     ("Esc", "Zpět • formulář lze obnovit přes F10"),
-    ("Ctrl+C", "Ukončit po dokončení úloh záloh"),
+    ("Ctrl+C", "Ukončit po dokončení zápisů a úloh záloh"),
     ("Server", "Enter otevře cíl, Tab popis a omezení"),
     ("Spojení", "a aktivní, d dlouhé, z zámky, b blokátor"),
     ("Databáze", "s řazení, t systémové, Tab → Enter DDL"),
