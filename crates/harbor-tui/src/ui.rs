@@ -4,14 +4,19 @@ use harbor_themes::{rgb, terminal, ThemeId};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::Line,
+    text::{Line, Span},
     widgets::{
         Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Sparkline, Wrap,
     },
     Frame,
 };
 use std::collections::BTreeSet;
+use std::time::Instant;
 use zeroize::Zeroizing;
+
+mod cockpit;
+mod workbench;
+use workbench::{clip, input_tail, Workbench};
 
 const PAGES: [&str; 14] = [
     "Server",
@@ -93,6 +98,7 @@ enum Action {
     VariableToConfig,
     BackupStart,
     BackupVerify,
+    BackupCheck,
     BackupRestore,
     BackupDelete,
     JobCancel,
@@ -120,10 +126,10 @@ const MENU: &[(&str, Action)] = &[
     ("Zálohy (8)", Action::Page(BACKUPS)),
     ("Profily (9, F3)", Action::Page(PROFILES)),
     ("Nastavení (0)", Action::Page(SETTINGS)),
-    ("Výkon a dotazy ([ ])", Action::Page(PERFORMANCE)),
-    ("Replikace ([ ])", Action::Page(REPLICATION)),
-    ("SQL konzole ([ ])", Action::Page(CONSOLE)),
-    ("Porovnání serverů ([ ])", Action::Page(COMPARE)),
+    ("Výkon a dotazy (v)", Action::Page(PERFORMANCE)),
+    ("Replikace (r)", Action::Page(REPLICATION)),
+    ("SQL konzole (F2)", Action::Page(CONSOLE)),
+    ("Porovnání serverů (=)", Action::Page(COMPARE)),
     ("Nápověda", Action::Help),
     ("Obnovit", Action::Refresh),
     ("Nový profil", Action::NewProfile),
@@ -176,6 +182,7 @@ const MENU: &[(&str, Action)] = &[
     ("Proměnná: uložit do konfigurace…", Action::VariableToConfig),
     ("Záloha: vytvořit…", Action::BackupStart),
     ("Záloha: ověřit vybranou", Action::BackupVerify),
+    ("Záloha: kontrola obnovy bez zápisu", Action::BackupCheck),
     ("Záloha: obnovit vybranou…", Action::BackupRestore),
     ("Záloha: smazat vybraný soubor…", Action::BackupDelete),
     ("Úloha: zrušit běžící", Action::JobCancel),
@@ -268,6 +275,7 @@ fn page_actions(page: usize) -> &'static [Action] {
         BACKUPS => &[
             Action::BackupStart,
             Action::BackupVerify,
+            Action::BackupCheck,
             Action::BackupRestore,
             Action::BackupDelete,
             Action::JobCancel,
@@ -308,6 +316,7 @@ struct Field {
     label: String,
     value: Zeroizing<String>,
     secret: bool,
+    cursor: Option<usize>,
 }
 impl Field {
     fn new(label: &str, value: &str) -> Self {
@@ -315,6 +324,7 @@ impl Field {
             label: label.into(),
             value: Zeroizing::new(value.into()),
             secret: false,
+            cursor: None,
         }
     }
     fn password() -> Self {
@@ -322,6 +332,7 @@ impl Field {
             label: "Heslo (pouze v paměti)".into(),
             value: Zeroizing::new(String::new()),
             secret: true,
+            cursor: None,
         }
     }
     fn secret(&self) -> Secret {
@@ -332,16 +343,71 @@ impl Field {
             label: label.into(),
             value: Zeroizing::new(String::new()),
             secret: true,
+            cursor: None,
         }
     }
     /// Secret or None when left empty.
     fn optional_secret(&self) -> Option<Secret> {
         (!self.value.is_empty()).then(|| self.secret())
     }
+    fn edit(&mut self, key: KeyEvent) {
+        let at = self.cursor.unwrap_or(self.value.len());
+        let previous = || {
+            self.value[..at]
+                .char_indices()
+                .next_back()
+                .map_or(0, |(i, _)| i)
+        };
+        let next = || at + self.value[at..].chars().next().map_or(0, char::len_utf8);
+        match key.code {
+            K::Char('u') if key.modifiers.contains(M::CONTROL) => {
+                self.value = Zeroizing::new(String::new());
+                self.cursor = None;
+            }
+            K::Left => self.cursor = Some(previous()),
+            K::Right => self.cursor = Some(next()),
+            K::Home => self.cursor = Some(0),
+            K::End => self.cursor = None,
+            K::Backspace if at > 0 => {
+                let prev = previous();
+                self.value.remove(prev);
+                self.cursor = Some(prev);
+            }
+            K::Delete if at < self.value.len() => {
+                self.value.remove(at);
+            }
+            K::Char(c) if !c.is_control() && !key.modifiers.intersects(M::CONTROL | M::ALT) => {
+                self.value.insert(at, c);
+                self.cursor = Some(at + c.len_utf8());
+            }
+            _ => (),
+        }
+    }
+    fn display(&self, focused: bool, width: usize) -> String {
+        let mask = |s: &str| {
+            if self.secret {
+                "*".repeat(s.chars().count())
+            } else {
+                safe_text(s)
+            }
+        };
+        if !focused {
+            return clip(&mask(&self.value), width);
+        }
+        let (before, after) = self.value.split_at(self.cursor.unwrap_or(self.value.len()));
+        let before = input_tail(&mask(before), width.saturating_sub(2));
+        let room = width.saturating_sub(Line::from(before.as_str()).width() + 1);
+        format!(
+            "{before}{}{}",
+            if after.is_empty() { "_" } else { "│" },
+            clip(&mask(after), room)
+        )
+    }
 }
 /// Selected row identity; the index follows it when a refresh reorders the list.
 #[derive(Clone, PartialEq, Debug)]
 enum RowKey {
+    Incident(String, Option<u64>, Option<String>),
     Database(String),
     Account(Account),
     Process(u64),
@@ -350,6 +416,7 @@ enum RowKey {
     Backup(std::path::PathBuf),
     Log(usize),
     Profile(String),
+    Statement(String, String),
 }
 enum Outcome {
     Keep,
@@ -373,7 +440,10 @@ enum Kind {
     Variable(Variable),
     Backup,
     Verify(std::path::PathBuf),
-    Restore(std::path::PathBuf),
+    Restore {
+        path: std::path::PathBuf,
+        check: bool,
+    },
     Schedule,
     Unschedule,
     /// Value of this option in Harbor's option file.
@@ -403,9 +473,15 @@ impl Kind {
             || matches!(
                 self,
                 Self::Maintenance(_)
+                    | Self::Console
+                    | Self::Compare
+                    | Self::Database
+                    | Self::Account
+                    | Self::Role
                     | Self::Variable(_)
                     | Self::Backup
-                    | Self::Restore(_)
+                    | Self::Schedule
+                    | Self::Restore { .. }
                     | Self::ConfigValue(_)
                     | Self::ConfigRemove
             )
@@ -475,6 +551,9 @@ enum Pending {
 struct Confirmation {
     action: Pending,
     yes: bool,
+    scroll: u16,
+    /// A target that went stale must be reviewed again, even after reconnection.
+    invalid: Option<&'static str>,
     /// Name typed to unlock a destructive change.
     typed: String,
 }
@@ -483,6 +562,8 @@ impl Confirmation {
         Self {
             action,
             yes: false,
+            scroll: 0,
+            invalid: None,
             typed: String::new(),
         }
     }
@@ -493,6 +574,68 @@ impl Confirmation {
             Pending::Service(ServiceAction::Stop, unit) => Some(unit),
             _ => None,
         }
+    }
+    fn blocked(&self, session: &Session) -> Option<&'static str> {
+        if self.invalid.is_some() {
+            return self.invalid;
+        }
+        if !matches!(
+            self.action,
+            Pending::Server(_)
+                | Pending::Restore(_)
+                | Pending::ConsoleWrite(..)
+                | Pending::Service(..)
+                | Pending::WriteConfig(_)
+        ) {
+            return None;
+        }
+        if session.read_only() {
+            return Some("Profil je jen pro čtení. Zápis nebyl proveden.");
+        }
+        if session.restore_blocks_writes() {
+            return Some("Zápis odmítnut. Vyčkejte na dokončení obnovy a nový snímek serveru.");
+        }
+        if let Pending::Service(ServiceAction::Start, unit) = &self.action {
+            // A stopped database cannot refresh its SQL snapshot. Only the
+            // independently verified host status may authorize this exception.
+            let same_unit = session
+                .profile
+                .as_ref()
+                .is_some_and(|p| &p.host.service == unit);
+            return (!same_unit || !session.can_start_service()).then_some(
+                "Spuštění nelze ověřit. Na stránce Služba stiskněte F5 a zkontrolujte stav.",
+            );
+        }
+        let Some(snapshot) = session
+            .snapshot
+            .as_ref()
+            .filter(|_| !session.stale && session.profile.is_some())
+        else {
+            return Some("Neaktuální snímek. Zápis odmítnut. Obnovte spojení a znovu ověřte cíl.");
+        };
+        if let Pending::Server(Change::KillQuery { target } | Change::KillConnection { target }) =
+            &self.action
+        {
+            let same = snapshot.processes.iter().any(|p| {
+                p.id == target.id
+                    && p.id != 0
+                    && p.user == target.user
+                    && p.host == target.host
+                    && p.database == target.database
+                    && p.query_id == target.query_id
+                    && p.query == target.query
+                    && p.command == target.command
+                    && p.seconds >= target.seconds
+                    && (!matches!(p.command.as_str(), "Query" | "Execute") || p.query_id != 0)
+            });
+            if !same
+                || matches!(self.action, Pending::Server(Change::KillQuery { .. }))
+                    && !target.running_query()
+            {
+                return Some("Cíl KILL se změnil nebo zmizel. Zkontrolujte znovu spojení.");
+            }
+        }
+        None
     }
     /// Server changes and restores return to their suspended form when cancelled.
     fn returns_to_form(&self) -> bool {
@@ -507,6 +650,7 @@ impl Confirmation {
 }
 pub struct App {
     session: Session,
+    ui: Workbench,
     settings: Settings,
     store: Option<ConfigStore>,
     theme: ThemeId,
@@ -535,7 +679,6 @@ pub struct App {
     long: bool,
     key_only: bool,
     changed_only: bool,
-    detail: String,
     status: String,
     status_at: std::time::Instant,
     /// Worker generation the selection and account-bound drafts belong to.
@@ -564,6 +707,11 @@ struct Palette {
     selected: Style,
     border: Color,
     accent: Color,
+    error: Color,
+    warning: Color,
+    success: Color,
+    muted: Color,
+    panel: Color,
 }
 impl App {
     pub fn new(args: &[String]) -> Self {
@@ -586,6 +734,7 @@ impl App {
             colors,
             ascii,
             session: Session::default(),
+            ui: Workbench::default(),
             settings,
             store,
             page: PROFILES,
@@ -608,7 +757,6 @@ impl App {
             long: false,
             key_only: true,
             changed_only: false,
-            detail: String::new(),
             status,
             status_at: std::time::Instant::now(),
             scope_generation: 0,
@@ -640,22 +788,54 @@ impl App {
         app.scope_generation = app.session.worker.generation();
         app
     }
+    fn recheck_confirmation(&mut self) {
+        if let Some(confirm) = &mut self.confirm {
+            confirm.invalid = confirm.blocked(&self.session);
+        }
+    }
     pub fn tick(&mut self) {
         self.session.tick(self.settings.refresh_seconds);
         self.sync_server_scope();
+        self.recheck_confirmation();
+        if !self.session.stale && self.session.snapshot.is_some() {
+            self.ui.sample_at = Some(self.session.last_refresh);
+        }
         self.reconcile_selection();
         self.autoload();
         self.host_autoload();
+        self.follow_drilldown();
     }
-    /// The variables and health pages load their data the first time they are shown
-    /// for a server; afterwards only on request.
+    pub fn wakeup(&self) -> std::time::Duration {
+        self.session.next_wakeup(self.settings.refresh_seconds)
+    }
+    pub fn finish_jobs(&mut self) {
+        while self.session.has_pending_jobs() || self.session.has_unfinished_writes() {
+            self.session.tick(300);
+            if self.session.has_pending_jobs() || self.session.has_unfinished_writes() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+    /// Suppress repeated requests while a read is pending or has failed. Once a
+    /// result arrives the cache itself is the marker: a restore may clear it
+    /// without changing the server generation.
     fn autoload(&mut self) {
         let finished = self.session.jobs.iter().filter(|j| j.finished()).count();
         if self.page == BACKUPS && (!self.backups_loaded || finished != self.jobs_finished_seen) {
             self.jobs_finished_seen = finished;
             self.reload_backups();
         }
-        if self.session.snapshot.is_none() {
+        let stale = self.session.stale;
+        if stale || self.session.health.is_some() {
+            self.loaded_health = None;
+        }
+        if stale || self.session.performance.is_some() {
+            self.loaded_performance = None;
+        }
+        if stale || self.session.replication.is_some() {
+            self.loaded_replication = None;
+        }
+        if stale || self.session.snapshot.is_none() {
             return;
         }
         let generation = self.session.worker.generation();
@@ -698,16 +878,22 @@ impl App {
         }
     }
     fn reload_backups(&mut self) {
+        if self.page == BACKUPS {
+            self.remember_selection();
+        }
         self.backups = list_backups(&self.settings.backup_dir());
         self.schedules = schedule::list();
         self.backups_loaded = true;
+        if self.page == BACKUPS {
+            self.reconcile_selection();
+        }
     }
     fn selected_backup(&mut self) -> Option<BackupFile> {
         let file = (self.page == BACKUPS)
-            .then(|| self.backups.get(self.selected).cloned())
+            .then(|| self.archives().get(self.selected).copied().cloned())
             .flatten();
         if file.is_none() {
-            self.say("Zálohu vyberte na obrazovce Zálohy (7).");
+            self.say("Zálohu vyberte na obrazovce Zálohy (8).");
         }
         file
     }
@@ -854,7 +1040,7 @@ impl App {
     }
     /// Statement statistics shown on Výkon (database source or the slow log file).
     fn statements(&self) -> Vec<StatementStat> {
-        match self
+        let mut items: Vec<_> = match self
             .session
             .performance
             .as_ref()
@@ -872,13 +1058,39 @@ impl App {
         }
         .into_iter()
         .filter(|s| matches_filter(&self.filters[PERFORMANCE], &[&s.query, &s.schema]))
-        .collect()
+        .collect();
+        items.sort_by(|a, b| match self.ui.performance_sort {
+            1 => b.average_ms().total_cmp(&a.average_ms()),
+            2 => b.count.cmp(&a.count),
+            3 => b.rows_examined.cmp(&a.rows_examined),
+            _ => b.total_seconds.total_cmp(&a.total_seconds),
+        });
+        items
     }
     fn transactions(&self) -> Vec<Transaction> {
         self.session
             .locks
             .as_ref()
-            .map(|r| r.transactions.clone())
+            .map(|r| {
+                r.transactions
+                    .iter()
+                    .filter(|t| {
+                        matches_filter(
+                            &self.filters[PROCESSES],
+                            &[
+                                &format!("#{}", t.thread),
+                                &t.user,
+                                &t.database,
+                                &t.host,
+                                &t.command,
+                                &t.query,
+                                &t.state,
+                            ],
+                        )
+                    })
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default()
     }
     /// Rows of Replikace: replication channels first, then binary logs.
@@ -916,6 +1128,7 @@ impl App {
                 ),
             )
         }));
+        rows.retain(|(_, text)| matches_filter(&self.filters[REPLICATION], &[text]));
         rows
     }
     fn replication_text(&self) -> String {
@@ -1045,22 +1258,32 @@ impl App {
             }
         }
     }
-    fn console_rows(&self) -> Vec<String> {
+    fn console_match(&self, row: &[Option<String>]) -> bool {
+        let query = &self.filters[CONSOLE];
+        query.is_empty()
+            || row
+                .iter()
+                .any(|cell| matches_filter(query, &[cell.as_deref().unwrap_or("NULL")]))
+    }
+    fn console_grid(&self) -> (String, Vec<String>) {
         let Some(job) = &self.session.console else {
-            return Vec::new();
+            return Default::default();
         };
         match job.result() {
-            None => vec![format!(
-                "Běží {} s… (F10 → zrušit)",
-                job.started.elapsed().as_secs()
-            )],
-            Some(Err(error)) => vec![format!("! {}", safe_text(&error))],
+            None => (
+                String::new(),
+                vec![format!(
+                    "Běží {} s… (F6 zrušit)",
+                    job.started.elapsed().as_secs()
+                )],
+            ),
+            Some(Err(error)) => (String::new(), vec![format!("! {}", safe_text(&error))]),
             Some(Ok(result)) => {
                 if let Some(n) = result.affected {
-                    return vec![format!(
-                        "Provedeno: {n} řádků změněno • {} ms",
-                        result.elapsed_ms
-                    )];
+                    return (
+                        String::new(),
+                        vec![format!("Změněné řádky: {n} • {} ms", result.elapsed_ms)],
+                    );
                 }
                 let widths: Vec<usize> = (0..result.columns.len())
                     .map(|c| {
@@ -1085,13 +1308,14 @@ impl App {
                         .collect::<Vec<_>>()
                         .join(" │ ")
                 };
-                let mut rows = vec![format_row(
-                    result.columns.iter().map(String::as_str).collect(),
-                )];
-                rows.extend(result.rows.iter().map(|r| {
-                    format_row(r.iter().map(|v| v.as_deref().unwrap_or("NULL")).collect())
-                }));
-                rows
+                let header = format_row(result.columns.iter().map(String::as_str).collect());
+                let rows = result
+                    .rows
+                    .iter()
+                    .filter(|row| self.console_match(row))
+                    .map(|r| format_row(r.iter().map(|v| v.as_deref().unwrap_or("NULL")).collect()))
+                    .collect();
+                (header, rows)
             }
         }
     }
@@ -1099,36 +1323,49 @@ impl App {
         let Some(job) = &self.session.console else {
             return "F10 → Konzole: spustit dotaz… (jeden příkaz; čtení v transakci READ ONLY, zápis po potvrzení)".into();
         };
-        let mut lines = vec![format!("SQL: {}", safe_text(&job.statement))];
-        if let Some(Ok(result)) = job.result() {
-            if result.affected.is_none() {
-                lines.push(format!(
-                    "{} řádků{} • {} ms",
-                    result.rows.len(),
-                    if result.truncated {
-                        " (prvních 1000)"
-                    } else {
-                        ""
-                    },
-                    result.elapsed_ms
-                ));
-                if let Some(row) = self
-                    .selected
-                    .checked_sub(1)
-                    .and_then(|i| result.rows.get(i))
-                {
-                    for (column, value) in result.columns.iter().zip(row) {
-                        lines.push(format!(
-                            "{}: {}",
-                            safe_text(column),
-                            value
-                                .as_deref()
-                                .map(safe_text)
-                                .unwrap_or_else(|| "NULL".into())
-                        ));
+        let mut lines = vec![format!(
+            "DB: {} • SQL: {}",
+            if self.ui.console_db.is_empty() {
+                "—".into()
+            } else {
+                safe_text(&self.ui.console_db)
+            },
+            safe_text(&job.statement)
+        )];
+        match job.result() {
+            Some(Err(error)) => lines.push(format!("! {}", safe_text(&error))),
+            Some(Ok(result)) => {
+                if result.affected.is_none() {
+                    lines.push(format!(
+                        "Řádky: {}{} • {} ms • CSV: celý výsledek",
+                        result.rows.len(),
+                        if result.truncated {
+                            " (prvních 1000)"
+                        } else {
+                            ""
+                        },
+                        result.elapsed_ms
+                    ));
+                    if let Some(row) = result
+                        .rows
+                        .iter()
+                        .filter(|row| self.console_match(row))
+                        .nth(self.selected)
+                    {
+                        for (column, value) in result.columns.iter().zip(row) {
+                            lines.push(format!(
+                                "{}: {}",
+                                safe_text(column),
+                                value
+                                    .as_deref()
+                                    .map(safe_text)
+                                    .unwrap_or_else(|| "NULL".into())
+                            ));
+                        }
                     }
                 }
             }
+            None => (),
         }
         lines.join("\n")
     }
@@ -1158,7 +1395,7 @@ impl App {
             .collect();
         if !report.waits.is_empty() {
             lines.push(format!(
-                "{} dotazů čeká na zámek • kořenové blokující spojení: {} (označené !)",
+                "Čekání na zámek: {} • kořenová blokující spojení (!): {}",
                 report.waits.len(),
                 report
                     .root_blockers
@@ -1184,15 +1421,27 @@ impl App {
                 safe_text(&t.host),
                 safe_text(&t.database),
                 if t.idle() {
-                    "nečinná relace s otevřenou transakcí"
+                    "nečinná relace s otevřenou transakcí".into()
                 } else {
-                    &t.state
+                    safe_text(&t.state)
                 },
                 t.seconds,
                 t.rows_locked,
                 t.rows_modified,
                 safe_text(&t.isolation)
             ));
+            if !t.query.is_empty() {
+                lines.push(safe_text(&t.query));
+            }
+            for wait in report.waits.iter().filter(|w| w.waiting_thread == t.thread) {
+                lines.push(format!(
+                    "  čeká na #{} • {} s • {} {} • b přejít",
+                    wait.blocking_thread,
+                    wait.waiting_seconds,
+                    safe_text(&wait.lock_table),
+                    safe_text(&wait.lock_mode)
+                ));
+            }
             for w in report
                 .waits
                 .iter()
@@ -1216,6 +1465,13 @@ impl App {
     }
     fn row_keys(&self) -> Vec<RowKey> {
         match self.page {
+            SERVER => self
+                .session
+                .triage()
+                .findings
+                .into_iter()
+                .map(|i| RowKey::Incident(i.title, i.thread, i.channel))
+                .collect(),
             DATABASES => self
                 .databases()
                 .iter()
@@ -1239,14 +1495,15 @@ impl App {
             PERFORMANCE => self
                 .statements()
                 .into_iter()
-                .map(|s| RowKey::Variable(s.query))
+                .map(|s| RowKey::Statement(s.schema, s.query))
                 .collect(),
             REPLICATION => self
                 .replication_rows()
                 .into_iter()
                 .map(|(k, _)| RowKey::Variable(k))
                 .collect(),
-            CONSOLE => (0..self.console_rows().len()).map(RowKey::Log).collect(),
+            // SQL results never reorder; do not copy the entire result for each keystroke.
+            CONSOLE => Vec::new(),
             COMPARE => self
                 .differences()
                 .into_iter()
@@ -1263,14 +1520,13 @@ impl App {
                 .map(|f| RowKey::Finding(f.title.clone()))
                 .collect(),
             BACKUPS => self
-                .backups
+                .archives()
                 .iter()
                 .map(|b| RowKey::Backup(b.path.clone()))
                 .collect(),
             SERVICE => (0..self.log_lines().len()).map(RowKey::Log).collect(),
             PROFILES => self
-                .settings
-                .profiles
+                .profiles()
                 .iter()
                 .map(|p| RowKey::Profile(p.id.clone()))
                 .collect(),
@@ -1285,6 +1541,10 @@ impl App {
     fn reconcile_selection(&mut self) {
         let keys = self.row_keys();
         if keys.is_empty() {
+            if !matches!(self.page, SETTINGS | CONSOLE) {
+                self.selected = 0;
+                self.selected_key = None;
+            }
             return;
         }
         if let Some(index) = self
@@ -1295,9 +1555,9 @@ impl App {
             self.selected = index;
             return;
         }
-        if self.page != PROFILES {
-            self.selected = self.selected.min(keys.len() - 1);
-        }
+        self.selected = self
+            .selected
+            .min(keys.len() - usize::from(self.page != PROFILES));
         self.selected_key = keys.get(self.selected).cloned();
     }
     /// Selection, details and account-bound drafts belong to one server; after a
@@ -1310,19 +1570,25 @@ impl App {
             self.selected = 0;
             self.selected_key = None;
             self.horizontal = 0;
-            self.detail.clear();
+            self.ui = Workbench::default();
+            self.status.clear();
+            self.filters = Default::default();
+            self.session.console_history.clear();
+            self.locks_view = false;
+            self.locks_requested = None;
+            self.long = false;
+            self.detail_focus = false;
             self.detail_scroll = 0;
             self.table_cursor = 0;
             self.table_overlay = false;
-            if matches!(
-                self.confirm.as_ref().map(|c| &c.action),
-                Some(Pending::Server(_))
-            ) {
-                self.confirm = None;
-            }
+            self.confirm = None;
         }
-        let accounts = self.session.snapshot.as_ref().map(|s| s.accounts.clone());
-        let missing = |a: &Account| accounts.as_ref().is_some_and(|list| !list.contains(a));
+        let missing = |a: &Account| {
+            self.session
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| !s.accounts.contains(a))
+        };
         let stale =
             |kind: &Kind| (switched && kind.server_bound()) || kind.account().is_some_and(missing);
         let mut dropped = false;
@@ -1432,6 +1698,11 @@ impl App {
                 selected: Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
                 border: Color::Reset,
                 accent: Color::Reset,
+                error: Color::Reset,
+                warning: Color::Reset,
+                success: Color::Reset,
+                muted: Color::Reset,
+                panel: Color::Reset,
             };
         }
         let colors = terminal(self.theme, mode == "16");
@@ -1469,13 +1740,19 @@ impl App {
                 .add_modifier(Modifier::BOLD),
             border: c("border"),
             accent: c("accent"),
+            error: c("error"),
+            warning: c("warning"),
+            success: c("success"),
+            muted: c("muted"),
+            panel: c("panel"),
         }
     }
     fn block<'a>(&self, title: impl Into<Line<'a>>, p: Palette) -> Block<'a> {
         let block = Block::default()
             .title(title)
             .borders(Borders::ALL)
-            .border_type(BorderType::Double)
+            .title_style(p.base.fg(p.accent).add_modifier(Modifier::BOLD))
+            .border_type(BorderType::Plain)
             .border_style(Style::default().fg(p.border))
             .style(p.base);
         if self.ascii {
@@ -1497,72 +1774,31 @@ impl App {
         let area = frame.area();
         let p = self.palette();
         frame.render_widget(Block::default().style(p.base), area);
-        if area.width < 80 || area.height < 24 {
-            frame.render_widget(Paragraph::new("Harbor potřebuje alespoň 80 × 24 znaků. Zvětšete terminál. Ctrl+C ukončí aplikaci bezpečně.").wrap(Wrap { trim: false }).style(p.base), area);
+        if !Self::fits(area) {
+            frame.render_widget(
+                Paragraph::new(if self.session.has_pending_jobs() {
+                    "Harbor • Zvětšete terminál na 56 × 16. Probíhá úloha, vyčkejte."
+                } else {
+                    "Harbor • Zvětšete terminál na 56 × 16. Ctrl+C ukončí aplikaci."
+                })
+                .wrap(Wrap { trim: false })
+                .style(p.base),
+                area,
+            );
             return;
         }
-        let rows = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(2),
-            Constraint::Min(1),
-            Constraint::Length(2),
-            Constraint::Length(1),
-        ])
-        .split(area);
-        frame.render_widget(
-            Paragraph::new(page_bar(self.page, rows[0].width as usize)).style(p.menu),
-            rows[0],
-        );
+        let body = self.chrome(frame, area, p);
         let profile = self
             .session
             .profile
             .as_ref()
             .map(|p| p.name.as_str())
             .unwrap_or("bez spojení");
-        frame.render_widget(
-            Paragraph::new(format!(
-                " Harbor / {} • {} • {}\n {}",
-                safe_text(profile),
-                if self.session.worker.busy {
-                    "PRACUJI…"
-                } else {
-                    &self.session.status
-                },
-                self.theme.label(),
-                self.session
-                    .profile
-                    .as_ref()
-                    .map(
-                        |p| if self.session.snapshot.as_ref().is_some_and(|s| s.demo) {
-                            "DEMO • žádné síťové spojení"
-                        } else {
-                            p.security_label()
-                        }
-                    )
-                    .unwrap_or("Připojení vyberte přes F3")
-            ))
-            .style(p.base),
-            rows[1],
-        );
         match self.page {
-            SERVER => self.overview(frame, rows[2], p),
-            SETTINGS => self.draw_settings(frame, rows[2], p),
-            _ => self.draw_list(frame, rows[2], p),
+            SERVER => self.overview(frame, body, p),
+            SETTINGS => self.draw_settings(frame, body, p),
+            _ => self.draw_list(frame, body, p),
         }
-        let status = self.status_line();
-        frame.render_widget(
-            Paragraph::new(safe_text(status))
-                .wrap(Wrap { trim: false })
-                .style(p.base),
-            rows[3],
-        );
-        frame.render_widget(
-            Paragraph::new(
-                " F1 Pomoc  F3 Profily  F5 Obnovit  F10/F9/Alt+M Menu  1–9,0 Obrazovky  Esc",
-            )
-            .style(p.menu),
-            rows[4],
-        );
         if self.table_overlay {
             self.draw_table_overlay(frame, p);
         }
@@ -1572,30 +1808,13 @@ impl App {
         if let Some(picker) = &self.picker {
             self.draw_picker(frame, picker, p);
         }
-        if self.help {
-            let area = centered(area, 76, 22);
-            frame.render_widget(Clear, area);
-            frame.render_widget(Paragraph::new("F10, F9 nebo Alt+M: všechny akce v nabídce\n1–9 a 0: přímo na obrazovku (Server … Nastavení)\nSlužba (7): stav, restart, log, konfigurace; vyžaduje přístup k serveru v profilu\nZálohy: F10 → Záloha: vytvořit / ověřit / obnovit; průběh vidíte v detailu\nŠipky / PageUp / PageDown: výběr a posuv\nEnter: otevřít detail, upravit profil nebo nastavení\nTab: přepnout na detail (Databáze: výběr tabulky, Enter = struktura)\nVlevo/vpravo: vodorovný posuv seznamu\nEsc: zavřít; formulář zůstane rozpracovaný\nF3: profily; F5: obnovit (na Doktorovi znovu zkontrolovat)\n\nOprávnění: mezerník zaškrtne, Enter na Zkontrolovat ukáže SQL.\nZápisy vyžadují potvrzení s náhledem SQL; výchozí je Zrušit.\nMazání vyžaduje opsat název objektu.\nSET GLOBAL platí do restartu; trvale: Proměnná → uložit do konfigurace.\nDEMO je simulace bez skutečného serveru.\nTCP standardně vyžaduje ověřenou identitu TLS.\n\nEsc zavře nápovědu.").block(self.block(" Nápověda ", p)).style(p.base).wrap(Wrap { trim: false }), area);
+        if self.ui.messages {
+            self.draw_messages(frame, p);
+        } else if self.help {
+            self.draw_help(frame, p);
         }
         if let Some(index) = self.menu {
-            let area = centered(area, 64, 26);
-            frame.render_widget(Clear, area);
-            let items: Vec<_> = menu_items(self.page)
-                .into_iter()
-                .map(|(label, _)| ListItem::new(label))
-                .collect();
-            let mut state = ListState::default().with_selected(Some(index));
-            frame.render_stateful_widget(
-                List::new(items)
-                    .block(self.block(
-                        format!(" Nabídka • {} nahoře • Enter / Esc ", PAGES[self.page]),
-                        p,
-                    ))
-                    .highlight_style(p.selected)
-                    .highlight_symbol("> "),
-                area,
-                &mut state,
-            );
+            self.draw_commands(frame, p, index);
         }
         if let Some(confirm) = &self.confirm {
             self.draw_confirm(frame, confirm, profile, p);
@@ -1607,8 +1826,15 @@ impl App {
             Pending::Server(change) => {
                 lines.push(format!("Server: {}", safe_text(profile)));
                 lines.push(safe_text(&change.summary()));
-                if let Change::KillQuery { target } = change {
-                    lines.push(format!("#{} {}", target.id, safe_text(&target.query)));
+                if let Change::KillQuery { target } | Change::KillConnection { target } = change {
+                    lines.push(format!(
+                        "#{} {}@{} • {} s • {}",
+                        target.id,
+                        safe_text(&target.user),
+                        safe_text(&target.host),
+                        target.seconds,
+                        safe_text(&target.query)
+                    ));
                 }
                 match preview(change) {
                     Ok(sql) => {
@@ -1647,6 +1873,19 @@ impl App {
                 } else {
                     "Cílová databáze nesmí existovat.".into()
                 });
+                if let Some(manifest) = self
+                    .backups
+                    .iter()
+                    .find(|b| b.path == r.path)
+                    .and_then(|b| b.manifest.as_ref().ok())
+                {
+                    lines.extend(
+                        manifest
+                            .restore_warnings()
+                            .into_iter()
+                            .map(|w| format!("! {w}")),
+                    );
+                }
             }
             Pending::DeleteBackup(path) => {
                 lines.push(format!(
@@ -1655,6 +1894,13 @@ impl App {
                 ));
             }
             Pending::Schedule(plan) => {
+                if let Some(profile) = &self.session.profile {
+                    lines.push(format!(
+                        "Cíl: {} • {}",
+                        workbench::endpoint(profile),
+                        profile.security_label()
+                    ));
+                }
                 lines.push(format!(
                     "Naplánovat zálohu profilu {} ({}), uchovávat {}:",
                     safe_text(&plan.profile_name),
@@ -1691,7 +1937,18 @@ impl App {
                     safe_text(profile),
                     safe_text(unit)
                 ));
+                if let Some(target) = &self.session.profile {
+                    if target.host.enabled() {
+                        lines.push(safe_text(&target.host.label()));
+                    }
+                }
                 lines.push(match action {
+                    ServiceAction::Start
+                        if self.session.stale && self.session.can_start_service() =>
+                    {
+                        "SQL není aktuální. Hostitel hlásí zastavenou službu. Spustit ji?"
+                            .to_string()
+                    }
                     ServiceAction::Start => "Služba se spustí.".to_string(),
                     _ => format!(
                         "{}: všech {} spojení se přeruší, běžící transakce se vrátí zpět.",
@@ -1732,86 +1989,81 @@ impl App {
                 lines.push("Projeví se po restartu; předchozí soubor zůstane jako .bak.".into());
             }
         }
-        if let Some(name) = confirm.required_name() {
-            lines.push(String::new());
-            lines.push(format!(
-                "NEVRATNÉ. Pro potvrzení napište název: {}",
-                safe_text(name)
+        let width = frame.area().width.min(92);
+        let preview = Paragraph::new(lines.join("\n"))
+            .wrap(Wrap { trim: false })
+            .style(p.base);
+        let height = preview
+            .line_count(width - 2)
+            .min(usize::from(u16::MAX - 10)) as u16;
+        let mut controls = Vec::new();
+        let blocked = confirm.blocked(&self.session);
+        if let Some(reason) = blocked {
+            controls.push(Line::styled(format!("! {reason}"), p.base.fg(p.error)));
+        } else if let Some(name) = confirm.required_name() {
+            controls.push(Line::styled(
+                format!("NEVRATNÉ • opište: {}", safe_text(name)),
+                p.base.fg(p.warning),
             ));
-            lines.push(format!("> {}_", safe_text(&confirm.typed)));
+            controls.push(Line::from(format!(
+                "> {}_",
+                input_tail(&safe_text(&confirm.typed), width as usize - 6)
+            )));
         }
-        lines.push(String::new());
-        lines.push(
-            if confirm.yes {
+        controls.push(Line::styled(
+            if blocked.is_some() {
+                "[ ZPĚT ]      Zápis zablokován"
+            } else if confirm.yes {
                 "  Zrušit       [ PROVÉST ZMĚNU ]"
             } else {
                 "[ ZRUŠIT ]      Provést změnu"
-            }
-            .into(),
+            },
+            if confirm.yes && blocked.is_none() {
+                p.base.fg(p.error).add_modifier(Modifier::BOLD)
+            } else {
+                p.selected
+            },
+        ));
+        controls.push(Line::from(if blocked.is_some() {
+            "↑↓ náhled • Enter / Esc zpět"
+        } else {
+            "Tab volba • ↑↓ náhled • Enter potvrdit • Esc zpět"
+        }));
+        let controls = Paragraph::new(controls)
+            .style(p.base)
+            .wrap(Wrap { trim: false });
+        let footer = controls.line_count(width - 2) as u16;
+        let area = centered(
+            frame.area(),
+            width,
+            height
+                .saturating_add(footer)
+                .saturating_add(3)
+                .min(frame.area().height - 4),
         );
-        lines.push("Tab / šipky změní volbu, Enter potvrdí, Esc zruší".into());
-        let area = centered(frame.area(), 78, (lines.len() + 4) as u16);
         frame.render_widget(Clear, area);
+        let block = self
+            .block(" Potvrzení změny ", p)
+            .border_style(p.base.fg(p.warning));
+        let [body, buttons] = Layout::vertical([Constraint::Min(1), Constraint::Length(footer)])
+            .areas(block.inner(area));
+        let end = height.saturating_sub(body.height);
+        self.ui.preview_end.set(end);
+        let offset = confirm.scroll.min(end);
         frame.render_widget(
-            Paragraph::new(lines.join("\n"))
-                .wrap(Wrap { trim: false })
-                .block(self.block(" Potvrzení změny ", p))
-                .style(p.base),
+            if end > 0 {
+                block.title_bottom(format!(" Náhled {offset}/{end} • PgUp/PgDn "))
+            } else {
+                block
+            },
             area,
         );
-    }
-    fn overview(&self, frame: &mut Frame, area: Rect, p: Palette) {
-        let Some(s) = &self.session.snapshot else {
-            frame.render_widget(Paragraph::new("Nejprve vyberte profil (F3) nebo otevřete DEMO v nabídce (F10). Žádné automatické spojení se serverem.").wrap(Wrap { trim: false }).block(self.block(" Přehled serveru ", p)), area);
-            return;
-        };
-        let rows = Layout::vertical([
-            Constraint::Length(6),
-            Constraint::Length(5),
-            Constraint::Min(1),
-        ])
-        .split(area);
-        let rate = self
-            .session
-            .qps
-            .map(|q| format!("{q:.1}"))
-            .unwrap_or_else(|| "čekám na druhý vzorek".into());
-        let text = format!("MariaDB {} | Uptime {} dní {} h\nRelace {}/{} | {} databází | {}\nDotazy klientů/s (bez Harboru): {} | Dlouhé dotazy: {}\nOS: Nezjištěno | Časové pásmo: {}", safe_text(&s.version), s.uptime/86400, s.uptime/3600%24, s.connections, s.max_connections, s.databases.len(), bytes_label(s.bytes()), rate, s.long_queries(), safe_text(&s.timezone));
-        frame.render_widget(
-            Paragraph::new(text)
-                .block(self.block(" Přehled serveru ", p))
-                .style(p.base),
-            rows[0],
-        );
-        let data: Vec<u64> = self
-            .session
-            .history
-            .iter()
-            .map(|q| q.round() as u64)
-            .collect();
-        frame.render_widget(
-            Sparkline::default()
-                .data(&data)
-                .block(self.block(" Dotazy klientů/s • bez dotazů Harboru • od připojení ", p))
-                .style(Style::default().fg(p.accent)),
-            rows[1],
-        );
-        frame.render_widget(
-            Paragraph::new(
-                s.notices
-                    .iter()
-                    .map(|n| safe_text(n))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            )
-            .wrap(Wrap { trim: false })
-            .block(self.block(" Informace / omezení ", p))
-            .style(p.base),
-            rows[2],
-        );
+        frame.render_widget(preview.scroll((offset, 0)), body);
+        frame.render_widget(controls, buttons);
     }
     fn databases(&self) -> Vec<&Database> {
-        self.session
+        let mut items: Vec<_> = self
+            .session
             .snapshot
             .as_ref()
             .map(|s| {
@@ -1823,7 +2075,43 @@ impl App {
                     })
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if self.ui.by_size {
+            items.sort_by_key(|d| std::cmp::Reverse(d.bytes));
+        }
+        items
+    }
+    fn profiles(&self) -> Vec<&Profile> {
+        self.settings
+            .profiles
+            .iter()
+            .filter(|pr| {
+                matches_filter(
+                    &self.filters[PROFILES],
+                    &[
+                        &pr.name,
+                        &pr.user,
+                        &workbench::endpoint(pr),
+                        pr.security_label(),
+                    ],
+                )
+            })
+            .collect()
+    }
+    fn archives(&self) -> Vec<&BackupFile> {
+        let query = &self.filters[BACKUPS];
+        self.backups
+            .iter()
+            .filter(|file| {
+                matches_filter(query, &[&file.name()])
+                    || file.manifest.as_ref().is_ok_and(|m| {
+                        matches_filter(query, &[&m.profile, &m.created_utc])
+                            || m.databases
+                                .iter()
+                                .any(|db| matches_filter(query, &[&db.name]))
+                    })
+            })
+            .collect()
     }
     fn accounts(&self) -> Vec<&Account> {
         self.session
@@ -1846,9 +2134,20 @@ impl App {
                     .iter()
                     .filter(|p| {
                         (!self.long || p.long_query())
+                            && (!self.ui.active_only
+                                || (p.id != s.source
+                                    && matches!(p.command.as_str(), "Query" | "Execute")))
                             && matches_filter(
                                 self.filter(),
-                                &[&p.user, &p.host, &p.database, &p.command, &p.query],
+                                &[
+                                    &format!("#{}", p.id),
+                                    &p.user,
+                                    &p.host,
+                                    &p.database,
+                                    &p.command,
+                                    &p.query,
+                                    &p.state,
+                                ],
                             )
                     })
                     .collect()
@@ -1879,7 +2178,13 @@ impl App {
             .as_ref()
             .map(|(_, list)| {
                 list.iter()
-                    .filter(|f| matches_filter(&self.filters[HEALTH], &[&f.title, &f.detail]))
+                    .filter(|f| {
+                        (!self.ui.severity_only || f.severity != Severity::Info)
+                            && matches_filter(
+                                &self.filters[HEALTH],
+                                &[&f.title, &f.detail, &f.recommendation, f.severity.label()],
+                            )
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -1961,7 +2266,7 @@ impl App {
                 .into_iter()
                 .map(|(_, r)| r)
                 .collect(),
-            CONSOLE => self.console_rows(),
+            CONSOLE => self.console_grid().1,
             COMPARE => self
                 .differences()
                 .iter()
@@ -1979,12 +2284,12 @@ impl App {
                 .iter()
                 .map(|p| {
                     format!(
-                        "#{:<7} {:<20} {:<18} {:>5}s {:<8} {}",
+                        "#{:<7} {:>5}s {:<8} {:<13} {:<12} {}",
                         p.id,
-                        safe_text(&p.user),
-                        safe_text(&p.database),
                         p.seconds,
                         safe_text(&p.command),
+                        clip(&safe_text(&p.user), 13),
+                        clip(&safe_text(&p.database), 12),
                         safe_text(&p.query)
                     )
                 })
@@ -2013,13 +2318,13 @@ impl App {
                 .map(|f| format!("[{:<8}] {}", f.severity.label(), safe_text(&f.title)))
                 .collect(),
             BACKUPS => self
-                .backups
+                .archives()
                 .iter()
                 .map(|b| match &b.manifest {
                     Ok(m) => format!(
                         "{:<34} {} {:>10}  {}{}",
                         safe_text(&b.name()),
-                        m.created_utc,
+                        safe_text(&m.created_utc),
                         human_bytes(b.bytes),
                         safe_text(
                             &m.databases
@@ -2038,15 +2343,18 @@ impl App {
                 .collect(),
             SERVICE => self.log_lines().iter().map(|l| safe_text(l)).collect(),
             PROFILES => self
-                .settings
-                .profiles
+                .profiles()
                 .iter()
                 .map(|p| {
                     format!(
-                        "{} • {} • {}",
+                        "{:<22} {:<12} {}",
                         safe_text(&p.name),
-                        safe_text(&p.user),
-                        p.security_label()
+                        if p.read_only {
+                            "JEN ČTENÍ"
+                        } else {
+                            "ČTENÍ/ZÁPIS"
+                        },
+                        workbench::endpoint(p)
                     )
                 })
                 .chain(std::iter::once("+ Nový profil (Enter)".into()))
@@ -2055,34 +2363,73 @@ impl App {
         }
     }
     fn empty_hint(&self) -> Option<&'static str> {
+        if self.session.snapshot.is_none() && !matches!(self.page, BACKUPS | SERVICE | PROFILES) {
+            return Some(if self.session.profile.is_some() && self.busy() {
+                "Připojuji k MariaDB…"
+            } else {
+                "Bez připojení. F3 → vyberte profil, nebo :demo pro simulaci."
+            });
+        }
+        if self.session.error.is_some()
+            && !self.busy()
+            && !matches!(self.page, BACKUPS | SERVICE | PROFILES)
+        {
+            return Some("! Data nejsou dostupná • viz chyba dole • F5 opakovat.");
+        }
+        if self.session.stale
+            && matches!(
+                self.page,
+                HEALTH | PERFORMANCE | REPLICATION | VARIABLES | PROCESSES
+            )
+        {
+            return Some("Čekám na aktuální snímek serveru. F5 obnovit.");
+        }
+        if !self.filter().is_empty() && !self.busy() {
+            return Some("Filtru nic neodpovídá. x zruší filtry.");
+        }
         match self.page {
+            DATABASES => Some("Žádné viditelné databáze. t zahrne i systémové."),
+            ACCOUNTS => Some("Bez viditelných účtů. Zkontrolujte oprávnění."),
             VARIABLES if self.session.variables.is_none() => Some("Načítám proměnné…"),
+            VARIABLES => Some("Žádná odpovídající proměnná. x ukáže všechny."),
             HEALTH if self.session.health.is_none() => Some("Probíhá kontrola…"),
+            HEALTH if self.ui.severity_only => {
+                Some("Bez zobrazených varování. h ukáže i informace.")
+            }
             HEALTH if self.findings().is_empty() => Some("Bez nálezů."),
             PROCESSES if self.locks_view && self.session.locks.is_none() => {
                 Some("Načítám transakce…")
             }
             PROCESSES if self.locks_view && self.transactions().is_empty() => {
-                Some("Žádná otevřená transakce InnoDB.")
+                Some("Žádná viditelná transakce InnoDB. Viz detail a omezení.")
             }
+            PROCESSES => Some("Žádné odpovídající spojení. x zruší filtry."),
             PERFORMANCE if self.session.performance.is_none() => Some("Načítám statistiky…"),
             PERFORMANCE if self.statements().is_empty() => {
                 Some("Žádné statistiky dotazů (viz detail).")
             }
             REPLICATION if self.session.replication.is_none() => Some("Načítám…"),
+            REPLICATION => Some("Bez viditelných kanálů a binlogů. Viz stav v detailu."),
             CONSOLE if self.session.console.is_none() => {
                 Some("Enter nebo F10 → Konzole: spustit dotaz…")
             }
+            CONSOLE => Some("Dotaz nevrátil žádné řádky."),
             COMPARE if self.session.compare.is_none() => {
                 Some("Enter nebo F10 → Porovnání: spustit… (připojený server vs. uložený profil)")
             }
-            COMPARE if self.differences().is_empty() => {
-                Some("Žádné rozdíly (nebo porovnání běží).")
-            }
+            COMPARE => Some(
+                match self.session.compare.as_ref().and_then(|c| c.result()) {
+                    None => "Porovnávám servery…",
+                    Some(Err(_)) => "! Porovnání selhalo. Viz detail.",
+                    Some(Ok(_)) => "Bez rozdílů v porovnaných datech. Viz případná omezení.",
+                },
+            ),
             SERVICE if self.session.host.is_none() => {
                 Some("Profil nemá přístup k serveru (F3 → profil → Přístup k serveru).")
             }
+            SERVICE if self.session.host_error.is_some() => Some("! Chyba hostitele. F5 opakovat."),
             SERVICE if self.session.host_logs.is_none() => Some("Načítám log…"),
+            SERVICE => Some("Žádné odpovídající záznamy. l změní úroveň logu."),
             BACKUPS if self.backups.is_empty() => Some("Žádné zálohy. F10 → Záloha: vytvořit…"),
             _ => None,
         }
@@ -2090,10 +2437,17 @@ impl App {
     /// Text of the detail pane for the current page.
     fn detail_text(&self) -> String {
         match self.page {
-            ACCOUNTS => match &self.session.account {
-                Some(detail) => account_text(detail),
-                None if self.session.grants_for.is_some() => "Načítám…".into(),
-                None => "Enter: načíst oprávnění vybraného účtu.".into(),
+            ACCOUNTS => {
+                let account = self.accounts().get(self.selected).copied();
+                let mut text = match &self.session.account {
+                    Some(detail) if account.is_some() && detail.account.as_ref()==account => account_text(detail),
+                    _ if self.session.grants_for.as_ref()==account && self.busy() => "Načítám oprávnění…".into(),
+                    _ => "Enter: načíst oprávnění vybraného účtu.".into(),
+                };
+                if let Some(reason) = self.session.snapshot.as_ref().and_then(|s|s.accounts_limited.as_ref()) {
+                    text.insert_str(0,&format!("! {}\n",safe_text(reason)));
+                }
+                text
             },
             VARIABLES => match self.variables().get(self.selected).copied() {
                 Some(v) => variable_text(v),
@@ -2106,7 +2460,7 @@ impl App {
             COMPARE => self.compare_text(),
             PERFORMANCE => match self.statements().get(self.selected) {
                 Some(s) => format!(
-                    "{}\nschéma {} • {}× • celkem {:.2} s • průměr {:.1} ms • max {:.2} s • řádky prohledané/vrácené {}/{}{}",
+                    "{}\nschéma {} • {}× • celkem {:.2} s • průměr {:.1} ms • max {:.2} s\nŘádky prohledané/vrácené {}/{} • bez indexu: {} • naposledy: {}{}",
                     safe_text(&s.query),
                     safe_text(&s.schema),
                     s.count,
@@ -2115,6 +2469,8 @@ impl App {
                     s.max_seconds,
                     s.rows_examined,
                     s.rows_sent,
+                    if self.session.performance.as_ref().is_some_and(|perf|perf.source==Some(StatsSource::PerformanceSchema)) {s.no_index.to_string()} else {"—".into()},
+                    safe_text(&s.last_seen),
                     s.sample
                         .as_ref()
                         .map(|x| format!("\nNejpomalejší spuštění: {}", safe_text(x)))
@@ -2123,6 +2479,18 @@ impl App {
                 None => self.performance_hint(),
             },
             PROCESSES if self.locks_view => self.locks_text(),
+            PROCESSES => self.processes().get(self.selected).map(|pr|format!(
+                "#{} • {}@{} • DB {} • {} {} s • ID dotazu {}\n{}\n{}",
+                pr.id,safe_text(&pr.user),safe_text(&pr.host),safe_text(&pr.database),safe_text(&pr.command),pr.seconds,pr.query_id,
+                safe_text(&pr.state),if pr.query.is_empty() {"Bez viditelného SQL.".into()} else {safe_text(&pr.query)}
+            )).unwrap_or_default(),
+            PROFILES => match self.profiles().get(self.selected) {
+                Some(pr) => format!("{}\n{} • {}\nSpráva hostitele: {}\nEnter → upravit nebo Shift+Tab → Připojit",
+                    workbench::endpoint(pr),pr.security_label(), if pr.read_only {"JEN ČTENÍ"} else {"ČTENÍ/ZÁPIS"},
+                    match &pr.host.access { HostAccess::None => "vypnutá".into(),HostAccess::Local=>"místní".into(),
+                        HostAccess::Ssh{target,port}=>format!("SSH {}:{port}",safe_text(target))}),
+                None => "Enter → nový profil  •  :demo → vyzkoušet simulaci\nTCP s ověřením TLS nebo místní Unix socket.\nPřístup SSH k hostiteli je volitelný. Pro dohled zvolte Jen pro čtení.".into(),
+            },
             HEALTH => match self.findings().get(self.selected) {
                 Some(f) => format!(
                     "{} • {}\n{}\nDoporučení: {}",
@@ -2133,7 +2501,7 @@ impl App {
                 ),
                 None => String::new(),
             },
-            _ => self.detail.clone(),
+            _ => String::new(),
         }
     }
     fn backups_text(&self) -> String {
@@ -2152,11 +2520,10 @@ impl App {
                         ""
                     }
                 ),
-                Some(Ok(summary)) => format!("✓ {}", safe_text(summary)),
-                Some(Err(error)) => format!("✗ {}: {}", safe_text(&job.title), safe_text(error)),
+                Some(result) => job_result(&job.title, result),
             });
         }
-        if let Some(file) = self.backups.get(self.selected) {
+        if let Some(file) = self.archives().get(self.selected) {
             match &file.manifest {
                 Ok(m) => {
                     lines.push(format!(
@@ -2180,7 +2547,11 @@ impl App {
                             human_bytes(db.bytes)
                         ));
                     }
-                    lines.extend(m.warnings.iter().map(|w| format!("  ! {}", safe_text(w))));
+                    lines.extend(
+                        m.restore_warnings()
+                            .iter()
+                            .map(|w| format!("  ! {}", safe_text(w))),
+                    );
                 }
                 Err(error) => {
                     lines.push(format!("{}: {}", safe_text(&file.name()), safe_text(error)))
@@ -2203,98 +2574,249 @@ impl App {
         lines.join("\n")
     }
     fn draw_list(&self, frame: &mut Frame, area: Rect, p: Palette) {
-        let rows = Layout::vertical([
-            Constraint::Min(5),
-            Constraint::Length(if area.height > 23 { 11 } else { 7 }),
-        ])
-        .split(area);
-        let mut rows_text = self.list_rows();
-        if rows_text.is_empty() {
-            if let Some(hint) = self.empty_hint() {
-                rows_text.push(hint.into());
-            }
-        }
-        let list: Vec<_> = rows_text
-            .iter()
-            .map(|r| ListItem::new(r.chars().skip(self.horizontal).collect::<String>()))
-            .collect();
-        let mut state = ListState::default().with_selected(Some(self.selected));
-        let extra = match self.page {
-            VARIABLES => format!(
-                " • klíčové: {} • změněné: {}",
-                if self.key_only { "ano" } else { "ne" },
-                if self.changed_only { "ano" } else { "ne" }
-            ),
-            _ => String::new(),
-        };
-        frame.render_stateful_widget(
-            List::new(list)
-                .block(self.block(
-                    format!(
-                        " {} • filtr: {}{extra} • Enter detail ",
-                        PAGES[self.page],
-                        safe_text(self.filter())
-                    ),
-                    p,
-                ))
-                .highlight_style(p.selected)
-                .highlight_symbol("> "),
-            rows[0],
-            &mut state,
-        );
-        let focus = if self.detail_focus {
-            "> Detail • šipky • Tab zpět"
+        let (header, rows_text) = if self.page == CONSOLE {
+            self.console_grid()
         } else {
-            "Detail • Tab aktivuje • F10 akce"
+            (String::new(), self.list_rows())
+        };
+        let count = rows_text.len();
+        let wide =
+            area.width >= 138 && !matches!(self.page, DATABASES | CONSOLE | SERVICE | BACKUPS);
+        let rows = if wide {
+            Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).split(area)
+        } else {
+            let top = if self.detail_focus {
+                5
+            } else {
+                (area.height.saturating_mul(3) / 5)
+                    .min(count.min(usize::from(u16::MAX - 3)) as u16 + 3)
+                    .max(5)
+            };
+            Layout::vertical([Constraint::Length(top), Constraint::Min(5)]).split(area)
+        };
+        let caption = self.list_caption(count);
+        let block = self.block(
+            format!(" {} ", clip(&caption, rows[0].width as usize - 4)),
+            p,
+        );
+        let inner = block.inner(rows[0]);
+        frame.render_widget(block, rows[0]);
+        if count == 0 {
+            frame.render_widget(
+                Paragraph::new(self.empty_hint().unwrap_or("Žádné záznamy."))
+                    .style(p.base.fg(p.muted))
+                    .wrap(Wrap { trim: false }),
+                inner,
+            );
+        } else {
+            let columns = match self.page {
+                DATABASES => {
+                    "Databáze                Tabulky       Velikost  Znaková sada / kolace"
+                }
+                ACCOUNTS => "Uživatel                 Hostitel                 Ověření",
+                PROCESSES if self.locks_view => {
+                    " ID        Uživatel         Stav         Čas   Zamčené řádky  SQL"
+                }
+                PROCESSES => "ID          Čas Příkaz   Uživatel      Databáze     SQL",
+                VARIABLES => "Proměnná                           Hodnota                    Stav",
+                HEALTH => "Závažnost  Nález",
+                PERFORMANCE => "    Celkem    Počet     Průměr    SQL",
+                BACKUPS => {
+                    "Soubor                             Vytvořeno (UTC)          Velikost  Databáze"
+                }
+                PROFILES => "Profil                 Režim        Cíl",
+                COMPARE => "Oblast    Rozdíl     Objekt",
+                CONSOLE => header.as_str(),
+                _ => "",
+            };
+            let [head, body] = Layout::vertical([
+                Constraint::Length(u16::from(!columns.is_empty())),
+                Constraint::Min(1),
+            ])
+            .areas(inner);
+            let skip = |r: &str| r.chars().skip(self.horizontal).collect::<String>();
+            frame.render_widget(
+                Paragraph::new(format!("  {}", skip(columns))).style(p.menu),
+                head,
+            );
+            let list = rows_text.iter().map(|r| {
+                let color =
+                    if r.starts_with("[KRITICKÉ") || r.starts_with('✗') || r.contains("[ERROR]")
+                    {
+                        p.error
+                    } else if r.starts_with("[VAROVÁNÍ")
+                        || r.starts_with("!#")
+                        || r.contains("[Warning]")
+                    {
+                        p.warning
+                    } else {
+                        p.base.fg.unwrap_or(Color::Reset)
+                    };
+                ListItem::new(skip(r)).style(p.base.fg(color))
+            });
+            let mut state = ListState::default().with_selected(Some(self.selected));
+            frame.render_stateful_widget(
+                List::new(list)
+                    .highlight_style(if self.detail_focus {
+                        p.menu
+                    } else {
+                        p.selected
+                    })
+                    .highlight_symbol("> "),
+                body,
+                &mut state,
+            );
+        }
+        let focus = if self.detail_focus {
+            "> Detail • Tab zpět"
+        } else {
+            "Detail • Tab"
         };
         if self.page == DATABASES {
             self.draw_database_detail(frame, rows[1], p, focus);
             return;
         }
-        frame.render_widget(
-            Paragraph::new(self.detail_text())
-                .wrap(Wrap { trim: false })
-                .scroll((self.detail_scroll, 0))
-                .block(self.block(
-                    format!(
-                        " {}{} ",
-                        match self.page {
-                            ACCOUNTS => self
-                                .session
-                                .grants_for
-                                .as_ref()
-                                .map(|a| format!("Oprávnění {} • ", safe_text(&a.label())))
-                                .unwrap_or_default(),
-                            _ => String::new(),
-                        },
-                        focus
-                    ),
-                    p,
-                ))
-                .style(p.base),
+        let context = if self.page == ACCOUNTS {
+            self.accounts()
+                .get(self.selected)
+                .map(|a| format!("{} • ", safe_text(&a.label())))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        self.draw_detail(
+            frame,
             rows[1],
+            p,
+            format!(" {context}{focus} "),
+            self.detail_text(),
         );
     }
+    fn list_caption(&self, count: usize) -> String {
+        let mut text = format!(
+            "{}  {}/{}",
+            PAGES[self.page],
+            (self.selected + 1).min(count),
+            count
+        );
+        if !self.filter().is_empty() {
+            text.push_str(&format!("  /{}  x zrušit", safe_text(self.filter())));
+        }
+        let state = match self.page {
+            DATABASES => format!(
+                "{} • {}",
+                if self.ui.by_size {
+                    "velikost ↓"
+                } else {
+                    "výchozí pořadí"
+                },
+                if self.system {
+                    "včetně systémových"
+                } else {
+                    "uživatelské"
+                }
+            ),
+            VARIABLES => format!(
+                "{}{} • F5 načíst",
+                if self.key_only { "klíčové" } else { "vše" },
+                if self.changed_only {
+                    " • změněné"
+                } else {
+                    ""
+                }
+            ),
+            PROCESSES if self.locks_view => format!(
+                "Zámky • čekání: {} • ! blokátor",
+                self.session.locks.as_ref().map_or(0, |r| r.waits.len())
+            ),
+            PROCESSES => if self.long {
+                "dlouhé ≥30 s"
+            } else if self.ui.active_only {
+                "jen aktivní"
+            } else {
+                "všechny relace"
+            }
+            .into(),
+            HEALTH => self
+                .session
+                .health
+                .as_ref()
+                .map(|(at, _)| {
+                    format!(
+                        "kontrola před {} s{}",
+                        at.elapsed().as_secs(),
+                        if self.ui.severity_only {
+                            " • bez info"
+                        } else {
+                            ""
+                        }
+                    )
+                })
+                .unwrap_or_default(),
+            SERVICE => format!(
+                "{} • {}",
+                if self.log_from_file {
+                    "error log"
+                } else {
+                    "journal"
+                },
+                ["vše", "varování a chyby", "chyby"][self.log_level as usize]
+            ),
+            PERFORMANCE => format!(
+                "{} ↓ • {} • F5 načíst",
+                ["celkový čas", "průměr", "počet", "prohledané řádky"][self.ui.performance_sort],
+                match self
+                    .session
+                    .performance
+                    .as_ref()
+                    .and_then(|v| v.source.as_ref())
+                {
+                    Some(StatsSource::PerformanceSchema) => "performance_schema",
+                    Some(StatsSource::SlowLogTable) => "slow_log",
+                    Some(StatsSource::SlowLogFile(_)) => "slow log (soubor)",
+                    _ => "bez statistik",
+                }
+            ),
+            BACKUPS => format!(
+                "plány: {} • běžící úlohy: {}",
+                self.schedules.len(),
+                self.session.jobs.iter().filter(|j| !j.finished()).count()
+            ),
+            REPLICATION => "kanály a binlogy • F5 načíst".into(),
+            _ => String::new(),
+        };
+        if !state.is_empty() {
+            text.push_str("   ");
+            text.push_str(&state);
+        }
+        text
+    }
     fn draw_database_detail(&self, frame: &mut Frame, area: Rect, p: Palette, focus: &str) {
+        let tables = self.visible_tables();
+        let filter = if self.ui.table_filter.is_empty() {
+            String::new()
+        } else {
+            format!(" /{} • x zrušit", safe_text(&self.ui.table_filter))
+        };
         let title = format!(
-            " {}{} ",
-            self.session
-                .tables_for
-                .as_deref()
-                .map(|db| format!("Databáze {} • ", safe_text(db)))
+            " {}{}{} ",
+            self.databases()
+                .get(self.selected)
+                .map(|db| format!("Databáze {} • ", safe_text(&db.name)))
                 .unwrap_or_default(),
             if self.detail_focus {
-                "> Tabulky • šipky • Enter struktura • Tab zpět"
+                "> Tabulky"
             } else {
                 focus
-            }
+            },
+            filter
         );
         let block = self.block(title, p);
         let inner = block.inner(area);
         frame.render_widget(block, area);
-        let Some(detail) = &self.session.database else {
+        let Some(detail) = self.current_database() else {
             frame.render_widget(
-                Paragraph::new(if self.session.tables_for.is_some() {
+                Paragraph::new(if self.session.tables_for.is_some() && self.busy() {
                     "Načítám…"
                 } else {
                     "Enter: načíst tabulky a velikosti vybrané databáze."
@@ -2326,8 +2848,19 @@ impl App {
         ])
         .split(inner);
         frame.render_widget(Paragraph::new(summary.join("\n")).style(p.base), parts[0]);
-        let items: Vec<_> = detail
-            .tables
+        if tables.is_empty() {
+            frame.render_widget(
+                Paragraph::new(if self.ui.table_filter.is_empty() {
+                    "Bez viditelných tabulek."
+                } else {
+                    "Filtru nic neodpovídá. x zruší filtr tabulek."
+                })
+                .style(p.base.fg(p.muted)),
+                parts[1],
+            );
+            return;
+        }
+        let items: Vec<_> = tables
             .iter()
             .map(|t| {
                 ListItem::new(if t.view() {
@@ -2346,7 +2879,7 @@ impl App {
             .collect();
         let mut state = ListState::default().with_selected(
             self.detail_focus
-                .then_some(self.table_cursor.min(detail.tables.len().saturating_sub(1))),
+                .then_some(self.table_cursor.min(tables.len().saturating_sub(1))),
         );
         frame.render_stateful_widget(
             List::new(items)
@@ -2360,28 +2893,45 @@ impl App {
     fn draw_table_overlay(&self, frame: &mut Frame, p: Palette) {
         let area = centered(
             frame.area(),
-            frame.area().width.saturating_sub(4),
+            frame.area().width,
             frame.area().height.saturating_sub(4),
         );
         frame.render_widget(Clear, area);
         let (title, text) = match (&self.session.table, &self.session.table_for) {
-            (Some(detail), _) => (
-                format!(
-                    " {}.{} ",
-                    safe_text(&detail.database),
-                    safe_text(&detail.table)
-                ),
-                table_text(detail),
-            ),
-            (None, Some((db, t))) => (
+            (Some(detail), Some((db, table)))
+                if &detail.database == db && &detail.table == table =>
+            {
+                (
+                    format!(
+                        " {}.{} ",
+                        safe_text(&detail.database),
+                        safe_text(&detail.table)
+                    ),
+                    table_text(detail),
+                )
+            }
+            (_, Some((db, t))) => (
                 format!(" {}.{} ", safe_text(db), safe_text(t)),
-                "Načítám…".into(),
+                if self.busy() {
+                    "Načítám…".into()
+                } else {
+                    "! Strukturu se nepodařilo načíst.".into()
+                },
             ),
             _ => (" Tabulka ".into(), "Vyberte tabulku.".into()),
         };
+        let end = text
+            .lines()
+            .count()
+            .saturating_sub(area.height as usize - 2)
+            .min(u16::MAX as usize) as u16;
+        self.ui.preview_end.set(end);
         frame.render_widget(
             Paragraph::new(text)
-                .scroll((self.overlay_scroll, 0))
+                .scroll((
+                    self.overlay_scroll.min(end),
+                    self.horizontal.min(65535) as u16,
+                ))
                 .block(self.block(
                     format!("{title}• šipky posouvají • F10 údržba • Esc zavře "),
                     p,
@@ -2394,7 +2944,7 @@ impl App {
         let items = [
             format!("Motiv: {} (Enter přepíná)", self.theme.label()),
             format!("Barvy: {} (auto / truecolor / 16 / mono)", self.colors),
-            format!("Rámečky ASCII: {}", self.ascii),
+            format!("Rámečky ASCII: {}", if self.ascii { "ano" } else { "ne" }),
             format!("Obnovování: {} sekund", self.settings.refresh_seconds),
         ];
         let mut state = ListState::default().with_selected(Some(self.selected.min(3)));
@@ -2408,9 +2958,20 @@ impl App {
         );
     }
     fn draw_dialog(&self, frame: &mut Frame, d: &Dialog, p: Palette) {
-        let area = centered(frame.area(), 76, (d.fields.len() * 2 + 6) as u16);
+        let area = centered(
+            frame.area(),
+            76,
+            ((d.fields.len() * 2 + 6) as u16).min(frame.area().height - 4),
+        );
         frame.render_widget(Clear, area);
-        let block = self.block(" Formulář • Tab / Shift+Tab • Esc ponechá rozpracované ", p);
+        let title = match d.kind {
+            Kind::Profile(_) => "Profil • Shift+Tab → Připojit • Ctrl+U vymazat",
+            Kind::Restore { check: true, .. } => "Kontrola archivu a cíle • bez zápisu",
+            Kind::Restore { check: false, .. } => "Obnova • další krok zobrazí potvrzení",
+            Kind::Console => "SQL • Ctrl+P/N historie • Ctrl+U vymazat",
+            _ => "Formulář • Tab / Shift+Tab • Esc odložit",
+        };
+        let block = self.block(format!(" {title} "), p);
         let inner = block.inner(area);
         frame.render_widget(block, area);
         // Long forms (profile) scroll so the focused field and the buttons stay visible.
@@ -2429,13 +2990,9 @@ impl App {
             lines.push(Line::from(format!(
                 "{}{}",
                 if i == d.focus { "> " } else { "  " },
-                field.label
+                safe_text(&field.label)
             )));
-            let text = if field.secret {
-                "*".repeat(field.value.chars().count())
-            } else {
-                safe_text(&field.value)
-            };
+            let text = field.display(i == d.focus, inner.width as usize - 2);
             lines.push(Line::styled(
                 format!("  {text}"),
                 if i == d.focus { p.selected } else { p.base },
@@ -2451,6 +3008,10 @@ impl App {
         }
         let buttons = if matches!(d.kind, Kind::Profile(_)) {
             vec!["Zrušit", "Uložit", "Test", "Připojit"]
+        } else if matches!(d.kind, Kind::Restore { check: true, .. }) {
+            vec!["Zrušit", "Ověřit bez zápisu"]
+        } else if matches!(d.kind, Kind::Console) {
+            vec!["Zrušit", "Spustit / náhled zápisu"]
         } else {
             vec!["Zrušit", "Zkontrolovat"]
         };
@@ -2519,48 +3080,60 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        let before = (self.page, self.selected);
         self.handle_key(key);
+        // Remember a stale target at opening, even if the next poll recovers.
+        self.recheck_confirmation();
+        if before != (self.page, self.selected) {
+            self.detail_scroll = 0;
+            self.table_cursor = 0;
+            self.ui.table_filter.clear();
+        }
         self.remember_selection();
     }
     fn handle_key(&mut self, key: KeyEvent) {
         if key.code == K::Char('c') && key.modifiers.contains(M::CONTROL) {
-            self.quit = true;
+            self.request_quit();
             return;
         }
         if self.confirm.is_some() {
             self.confirm_key(key);
             return;
         }
+        if self.filter_key(key) {
+            return;
+        }
         if is_menu_key(&key) {
+            self.ui.commands.clear();
             self.menu = if self.menu.is_some() { None } else { Some(0) };
             return;
         }
         if let Some(index) = self.menu {
-            let items = menu_items(self.page);
+            self.command_key(key, index);
+            return;
+        }
+        if self.ui.messages || self.help {
+            let offset = &mut self.ui.help_scroll;
+            *offset = (*offset).min(self.ui.help_end.get());
             match key.code {
-                K::Esc => self.menu = None,
-                K::Up => self.menu = Some(index.saturating_sub(1)),
-                K::Down => self.menu = Some((index + 1).min(items.len() - 1)),
-                K::PageUp => self.menu = Some(index.saturating_sub(8)),
-                K::PageDown => self.menu = Some((index + 8).min(items.len() - 1)),
-                K::Enter => {
-                    if let Some(action) = items[index].1 {
-                        self.menu = None;
-                        self.run(action);
-                    }
+                K::Esc | K::F(1) | K::F(4) | K::Enter | K::Char('?') => {
+                    self.help = false;
+                    self.ui.messages = false;
                 }
+                K::Up => *offset = offset.saturating_sub(1),
+                K::Down => *offset += 1,
+                K::PageUp => *offset = offset.saturating_sub(8),
+                K::PageDown => *offset += 8,
+                K::Home => *offset = 0,
+                K::End => *offset = self.ui.help_end.get(),
                 _ => (),
-            }
+            };
             return;
         }
-        if self.help {
-            if matches!(key.code, K::Esc | K::F(1) | K::Enter) {
-                self.help = false;
-            }
-            return;
-        }
-        if key.code == K::F(1) {
-            self.help = true;
+        if matches!(key.code, K::F(1) | K::F(4)) {
+            self.ui.help_scroll = 0;
+            self.help = key.code == K::F(1);
+            self.ui.messages = !self.help;
             return;
         }
         if self.dialog.is_some() {
@@ -2572,16 +3145,28 @@ impl App {
             return;
         }
         if self.table_overlay {
+            self.overlay_scroll = self.overlay_scroll.min(self.ui.preview_end.get());
             match key.code {
-                K::Esc | K::Enter => self.table_overlay = false,
+                K::Esc | K::Enter => {
+                    self.table_overlay = false;
+                    self.horizontal = 0;
+                }
                 K::Down => self.overlay_scroll = self.overlay_scroll.saturating_add(1),
                 K::Up => self.overlay_scroll = self.overlay_scroll.saturating_sub(1),
                 K::PageDown => self.overlay_scroll = self.overlay_scroll.saturating_add(10),
                 K::PageUp => self.overlay_scroll = self.overlay_scroll.saturating_sub(10),
+                K::Home => self.overlay_scroll = 0,
+                K::End => self.overlay_scroll = self.ui.preview_end.get(),
+                K::Right => self.horizontal = self.horizontal.saturating_add(8),
+                K::Left => self.horizontal = self.horizontal.saturating_sub(8),
                 _ => (),
             }
             return;
         }
+        if self.shortcut(key) {
+            return;
+        }
+        self.detail_scroll = self.detail_scroll.min(self.ui.detail_end.get());
         match key.code {
             K::Char(c @ '1'..='9') if key.modifiers.is_empty() => {
                 self.run(Action::Page(c as usize - '1' as usize));
@@ -2590,24 +3175,31 @@ impl App {
             K::Char(']') => self.run(Action::Page((self.page + 1) % PAGES.len())),
             K::Char('[') => self.run(Action::Page((self.page + PAGES.len() - 1) % PAGES.len())),
             K::F(3) => self.run(Action::Page(PROFILES)),
-            K::F(5) => {
-                self.session.request(Operation::Refresh);
-                if self.page == HEALTH {
-                    self.session.request(Operation::Health);
-                }
-            }
-            K::Tab | K::BackTab => {
+            K::Tab | K::BackTab if self.page != SETTINGS => {
                 self.detail_focus = !self.detail_focus;
             }
+            K::Home if self.detail_focus => {
+                self.table_cursor = 0;
+                self.detail_scroll = 0;
+            }
+            K::End if self.detail_focus && self.page == DATABASES => {
+                self.table_cursor = self.visible_tables().len().saturating_sub(1)
+            }
+            K::End if self.detail_focus => self.detail_scroll = self.ui.detail_end.get(),
+            K::Home => {
+                self.selected = 0;
+                self.horizontal = 0;
+            }
+            K::End if !self.detail_focus => self.selected = self.row_count().saturating_sub(1),
             K::Down if self.detail_focus && self.page == DATABASES => {
-                let count = self.session.tables().len();
+                let count = self.visible_tables().len();
                 self.table_cursor = (self.table_cursor + 1).min(count.saturating_sub(1));
             }
             K::Up if self.detail_focus && self.page == DATABASES => {
                 self.table_cursor = self.table_cursor.saturating_sub(1)
             }
             K::PageDown if self.detail_focus && self.page == DATABASES => {
-                let count = self.session.tables().len();
+                let count = self.visible_tables().len();
                 self.table_cursor = (self.table_cursor + 8).min(count.saturating_sub(1));
             }
             K::PageUp if self.detail_focus && self.page == DATABASES => {
@@ -2632,26 +3224,25 @@ impl App {
             K::PageDown => {
                 self.selected = (self.selected + 8).min(self.row_count().saturating_sub(1))
             }
-            K::Right => self.horizontal += 8,
+            K::Right => self.horizontal = self.horizontal.saturating_add(8),
             K::Left => self.horizontal = self.horizontal.saturating_sub(8),
             K::Enter => self.enter(),
-            K::Esc => {
-                self.page = SERVER;
-                self.detail.clear();
-            }
+            K::Esc if self.detail_focus => self.detail_focus = false,
+            K::Esc => self.run(Action::Page(SERVER)),
             _ => (),
         }
     }
     fn row_count(&self) -> usize {
-        if self.page == SETTINGS {
-            4
-        } else {
-            self.list_rows().len()
+        match self.page {
+            SETTINGS => 4,
+            SERVER => self.session.triage().findings.len(),
+            _ => self.list_rows().len(),
         }
     }
     fn enter(&mut self) {
         self.detail_scroll = 0;
         match self.page {
+            SERVER => self.open_incident(),
             DATABASES => {
                 if let Some(db) = self.databases().get(self.selected) {
                     let name = db.name.clone();
@@ -2669,22 +3260,9 @@ impl App {
             }
             CONSOLE => self.run(Action::ConsoleRun),
             COMPARE if self.session.compare.is_none() => self.run(Action::CompareRun),
-            COMPARE => self.detail_focus = true,
-            PERFORMANCE | REPLICATION => self.detail_focus = true,
-            PROCESSES if self.locks_view => self.detail_focus = true,
-            PROCESSES => {
-                if let Some(process) = self.processes().get(self.selected) {
-                    self.detail = format!(
-                        "#{} {}@{}\n{}",
-                        process.id,
-                        safe_text(&process.user),
-                        safe_text(&process.host),
-                        safe_text(&process.query)
-                    );
-                }
-            }
-            VARIABLES | HEALTH => self.detail_focus = true,
-            PROFILES => self.profile_dialog(self.settings.profiles.get(self.selected).cloned()),
+            COMPARE | PERFORMANCE | REPLICATION | PROCESSES | VARIABLES | HEALTH | BACKUPS
+            | SERVICE => self.detail_focus = true,
+            PROFILES => self.profile_dialog(self.profiles().get(self.selected).copied().cloned()),
             SETTINGS => match self.selected.min(3) {
                 0 => self.next_theme(),
                 1 => {
@@ -2737,17 +3315,98 @@ impl App {
         }
         detail
     }
-    fn selected_table(&mut self) -> Option<(String, TableInfo)> {
-        let found = self
+    fn current_database(&self) -> Option<&DatabaseDetail> {
+        let db = self.session.database.as_ref()?;
+        (self.page == DATABASES && self.databases().get(self.selected)?.name == db.name)
+            .then_some(db)
+    }
+    fn request_quit(&mut self) {
+        if self.session.has_pending_jobs() || self.session.has_unfinished_writes() {
+            self.say("Zápis ještě běží. Počkejte na dokončení.");
+        } else {
+            self.quit = true;
+        }
+    }
+    /// Lock metadata and process lists are separate snapshots: never resolve an
+    /// action by row number, or accept a different owner reusing the same ID.
+    fn process_target(&self) -> Option<Process> {
+        if self.page != PROCESSES {
+            return None;
+        }
+        if !self.locks_view {
+            return self.processes().get(self.selected).copied().cloned();
+        }
+        let transactions = self.transactions();
+        let t = transactions.get(self.selected)?;
+        self.session
+            .snapshot
+            .as_ref()?
+            .processes
+            .iter()
+            .find(|pr| {
+                pr.id == t.thread
+                    && pr.user == t.user
+                    && pr.host == t.host
+                    && pr.database == t.database
+                    && pr.command == t.command
+                    && pr.query == t.query
+            })
+            .cloned()
+    }
+
+    fn schedule_profile(&self) -> Result<&Profile> {
+        let live = self
             .session
-            .database
+            .profile
             .as_ref()
-            .filter(|_| self.page == DATABASES)
-            .and_then(|d| {
-                d.tables
-                    .get(self.table_cursor)
-                    .map(|t| (d.name.clone(), t.clone()))
-            });
+            .filter(|_| {
+                !self.session.stale && self.session.snapshot.as_ref().is_some_and(|s| !s.demo)
+            })
+            .ok_or_else(|| {
+                Error::Validation(
+                    "Pro plán se připojte ke skutečnému serveru s aktuálním snímkem.".into(),
+                )
+            })?;
+        let settings = self
+            .store
+            .as_ref()
+            .ok_or_else(|| Error::Config("Úložiště profilů není dostupné.".into()))?
+            .load()?;
+        if !settings
+            .profile(&live.id)
+            .is_some_and(|saved| live.matches_saved_connection(saved))
+        {
+            return Err(Error::Validation("Uložený profil neodpovídá živému připojení. Uložte nastavení a připojte se znovu (F3).".into()));
+        }
+        Ok(live)
+    }
+    fn validate_schedule(&self, plan: &schedule::Schedule) -> Result<()> {
+        let live = self.schedule_profile()?;
+        if live.id != plan.profile_id || live.name != plan.profile_name {
+            return Err(Error::Validation(
+                "Profil plánu se změnil. Připravte nový plán.".into(),
+            ));
+        }
+        Ok(())
+    }
+    fn visible_tables(&self) -> Vec<&TableInfo> {
+        self.current_database()
+            .into_iter()
+            .flat_map(|db| db.tables.iter())
+            .filter(|table| {
+                matches_filter(
+                    &self.ui.table_filter,
+                    &[&table.name, &table.engine, &table.kind, &table.comment],
+                )
+            })
+            .collect()
+    }
+    fn selected_table(&mut self) -> Option<(String, TableInfo)> {
+        let found = self.current_database().and_then(|d| {
+            self.visible_tables()
+                .get(self.table_cursor)
+                .map(|t| (d.name.clone(), (*t).clone()))
+        });
         if found.is_none() {
             self.say("Vyberte databázi (Enter), pak Tab a tabulku šipkami.");
         }
@@ -2756,10 +3415,7 @@ impl App {
     fn run(&mut self, action: Action) {
         if let Action::Page(page) = action {
             self.page = page;
-            self.selected = 0;
-            self.detail_focus = false;
-            self.detail_scroll = 0;
-            self.table_overlay = false;
+            self.reset_cursor();
             self.autoload();
             return;
         }
@@ -2778,10 +3434,11 @@ impl App {
             })
         };
         match action {
-            Action::Help => self.help = true,
-            Action::Refresh => {
-                self.session.request(Operation::Refresh);
+            Action::Help => {
+                self.ui.help_scroll = 0;
+                self.help = true;
             }
+            Action::Refresh => self.refresh_current(),
             Action::NewProfile => self.profile_dialog(None),
             Action::Demo => {
                 self.session.connect(
@@ -2794,7 +3451,10 @@ impl App {
                 );
                 self.page = SERVER;
             }
-            Action::Disconnect => self.session.disconnect(),
+            Action::Disconnect => {
+                self.session.disconnect();
+                self.run(Action::Page(PROFILES));
+            }
             Action::CreateDatabase => {
                 self.dialog = dialog(
                     Kind::Database,
@@ -2826,6 +3486,7 @@ impl App {
                         table: table.name,
                     });
                     self.overlay_scroll = 0;
+                    self.horizontal = 0;
                     self.table_overlay = true;
                 }
             }
@@ -2988,11 +3649,7 @@ impl App {
                 }
             }
             Action::KillQuery => {
-                if self.page != PROCESSES {
-                    self.say("Nejprve vyberte běžící dotaz na obrazovce Spojení (4).");
-                    return;
-                }
-                let target = self.processes().get(self.selected).map(|p| (*p).clone());
+                let target = self.process_target();
                 if let Some(target) = target.filter(|p| p.running_query()) {
                     self.confirm = Some(Confirmation::new(Pending::Server(Change::KillQuery {
                         target,
@@ -3030,33 +3687,17 @@ impl App {
             Action::ToggleLocks => {
                 self.locks_view = !self.locks_view;
                 self.locks_requested = None;
-                self.selected = 0;
-                self.page = PROCESSES;
+                self.run(Action::Page(PROCESSES));
             }
-            Action::KillConnection => {
-                let thread = match self.page {
-                    PROCESSES if self.locks_view => {
-                        self.transactions().get(self.selected).map(|t| t.thread)
-                    }
-                    PROCESSES => self.processes().get(self.selected).map(|p| p.id),
-                    _ => None,
-                };
-                let target = thread.and_then(|id| {
-                    self.session
-                        .snapshot
-                        .as_ref()
-                        .and_then(|s| s.processes.iter().find(|p| p.id == id).cloned())
-                });
-                match target {
-                    Some(target) => {
-                        self.confirm =
-                            Some(Confirmation::new(Pending::Server(Change::KillConnection {
-                                target,
-                            })))
-                    }
-                    None => self.say("Spojení vyberte na obrazovce Spojení (4)."),
+            Action::KillConnection => match self.process_target() {
+                Some(target) => {
+                    self.confirm =
+                        Some(Confirmation::new(Pending::Server(Change::KillConnection {
+                            target,
+                        })))
                 }
-            }
+                None => self.say("Spojení vyberte na obrazovce Spojení (4)."),
+            },
             Action::PerformanceReload => {
                 self.session.request(Operation::Performance);
                 self.session.host_slow_log = None;
@@ -3103,6 +3744,7 @@ impl App {
                 match stat.and_then(|s| s.sample.map(|sample| (s.schema, sample))) {
                     Some((schema, sample)) => {
                         self.page = CONSOLE;
+                        self.ui.history = None;
                         self.dialog = dialog(
                             Kind::Console,
                             vec![
@@ -3211,17 +3853,18 @@ impl App {
                 }
             }
             Action::ConsoleRun => {
+                self.ui.history = None;
                 let (database, sql) = self
                     .session
                     .console
                     .as_ref()
-                    .map(|c| (String::new(), c.statement.clone()))
-                    .unwrap_or_default();
-                let database = if database.is_empty() {
-                    self.session.tables_for.clone().unwrap_or_default()
-                } else {
-                    database
-                };
+                    .map(|c| (self.ui.console_db.clone(), c.statement.clone()))
+                    .unwrap_or_else(|| {
+                        (
+                            self.session.tables_for.clone().unwrap_or_default(),
+                            String::new(),
+                        )
+                    });
                 self.page = CONSOLE;
                 self.dialog = dialog(
                     Kind::Console,
@@ -3341,6 +3984,10 @@ impl App {
                     self.say("Zálohovat lze jen připojený skutečný server (ne demo).");
                     return;
                 }
+                if self.session.restore_blocks_writes() || self.session.has_pending_jobs() {
+                    self.say("Před zálohou vyčkejte na dokončení obnovy a nový snímek.");
+                    return;
+                }
                 self.dialog = dialog(
                     Kind::Backup,
                     vec![
@@ -3367,7 +4014,7 @@ impl App {
                     }
                 }
             }
-            Action::BackupRestore => {
+            Action::BackupRestore | Action::BackupCheck => {
                 if let Some(file) = self.selected_backup() {
                     if self.session.snapshot.as_ref().is_none_or(|s| s.demo) {
                         self.say("Obnovit lze jen do připojeného skutečného serveru.");
@@ -3381,7 +4028,10 @@ impl App {
                                 .map(|d| d.name.clone())
                                 .unwrap_or_default();
                             self.dialog = dialog(
-                                Kind::Restore(file.path.clone()),
+                                Kind::Restore {
+                                    path: file.path.clone(),
+                                    check: action == Action::BackupCheck,
+                                },
                                 vec![
                                     Field::new(
                                         &format!(
@@ -3417,12 +4067,8 @@ impl App {
                 None => self.say("Žádná úloha neběží."),
             },
             Action::ScheduleCreate => {
-                let Some(profile) = self.session.profile.clone() else {
-                    self.say("Nejprve se připojte k serveru, jehož zálohy chcete plánovat.");
-                    return;
-                };
-                if self.settings.profile(&profile.id).is_none() {
-                    self.say("Plán potřebuje uložený profil (F3).");
+                if let Err(error) = self.schedule_profile() {
+                    self.say(error.to_string());
                     return;
                 }
                 self.dialog = dialog(
@@ -3459,8 +4105,14 @@ impl App {
                     vec![Field::new("Hledat", self.filter())],
                 )
             }
-            Action::ToggleSystem => self.system = !self.system,
-            Action::ToggleLong => self.long = !self.long,
+            Action::ToggleSystem => {
+                self.system = !self.system;
+                self.reset_cursor();
+            }
+            Action::ToggleLong => {
+                self.long = !self.long;
+                self.reset_cursor();
+            }
             Action::ToggleKeyVariables => {
                 self.key_only = !self.key_only;
                 self.selected = 0;
@@ -3475,7 +4127,7 @@ impl App {
                     self.say("Profil k odstranění vyberte na obrazovce Profily.");
                     return;
                 }
-                if let Some(profile) = self.settings.profiles.get(self.selected) {
+                if let Some(profile) = self.profiles().get(self.selected) {
                     self.confirm = Some(Confirmation::new(Pending::DeleteProfile {
                         id: profile.id.clone(),
                     }));
@@ -3502,7 +4154,7 @@ impl App {
                     None => self.say("Uložená hesla odstraněných profilů jsou odstraněna."),
                 }
             }
-            Action::Quit => self.quit = true,
+            Action::Quit => self.request_quit(),
             Action::Page(_) | Action::NextTheme => unreachable!(),
         }
     }
@@ -3705,15 +4357,28 @@ impl App {
             }
             K::Tab | K::Down => d.focus = (d.focus + 1) % total,
             K::BackTab | K::Up => d.focus = (d.focus + total - 1) % total,
-            K::Char(c)
-                if d.focus < d.fields.len() && !key.modifiers.intersects(M::CONTROL | M::ALT) =>
+            K::Char(c @ ('p' | 'n'))
+                if key.modifiers.contains(M::CONTROL)
+                    && matches!(d.kind, Kind::Console)
+                    && d.focus == 1 =>
             {
-                if !c.is_control() {
-                    d.fields[d.focus].value.push(c);
+                let history = &self.session.console_history;
+                let end = history.len();
+                let pos = self.ui.history.unwrap_or(end);
+                if self.ui.history.is_none() {
+                    self.ui.sql_draft = d.fields[1].value.clone();
                 }
-            }
-            K::Backspace if d.focus < d.fields.len() => {
-                d.fields[d.focus].value.pop();
+                let next = if c == 'p' {
+                    pos.saturating_sub(1)
+                } else {
+                    (pos + 1).min(end)
+                };
+                self.ui.history = (next < end).then_some(next);
+                d.fields[1].value = history
+                    .get(next)
+                    .map(|s| Zeroizing::new(s.clone()))
+                    .unwrap_or_else(|| self.ui.sql_draft.clone());
+                d.fields[1].cursor = None;
             }
             K::Enter if d.focus < d.fields.len() => d.focus += 1,
             K::Enter if d.focus == d.fields.len() => {
@@ -3733,6 +4398,7 @@ impl App {
                     Err(error) => self.say(error.to_string()),
                 }
             }
+            _ if d.focus < d.fields.len() => d.fields[d.focus].edit(key),
             _ => (),
         }
         self.dialog = Some(d);
@@ -3838,6 +4504,7 @@ impl App {
                     if failed.is_some() {
                         profile.remember_password = true;
                         d.fields[15].value = Zeroizing::new("ANO".into());
+                        d.fields[15].cursor = None;
                     }
                     let id = self.try_save(|s| s.upsert_profile(profile))?;
                     // A second save of the same form updates this profile, not a new one.
@@ -3994,8 +4661,7 @@ impl App {
                 });
                 return Ok(Outcome::Close);
             }
-            Kind::Restore(path) => {
-                identifier(&v(1))?;
+            Kind::Restore { path, check } => {
                 let request = RestoreRequest {
                     path: path.clone(),
                     encryption: d.fields[3].optional_secret(),
@@ -4003,19 +4669,26 @@ impl App {
                     target: v(1),
                     replace: yes_no(v(2), "Nahradit")?,
                 };
+                request.validate_target()?;
+                if *check {
+                    if !self.session.start_job(JobSpec::Preflight(request)) {
+                        return Err(Error::Validation(
+                            "Jiná operace právě běží; opakujte kontrolu.".into(),
+                        ));
+                    }
+                    self.say("Kontrola archivu a cíle bez zápisu. Nezaručuje úspěšnou obnovu.");
+                    return Ok(Outcome::Close);
+                }
                 self.confirm = Some(Confirmation::new(Pending::Restore(request)));
                 return Ok(Outcome::Suspend);
             }
             Kind::Schedule => {
-                let profile =
-                    self.session.profile.clone().ok_or_else(|| {
-                        Error::Validation("Nejprve se připojte k serveru.".into())
-                    })?;
+                let profile = self.schedule_profile()?;
                 let file =
                     |text: String| (!text.is_empty()).then(|| std::path::PathBuf::from(text));
                 let plan = schedule::Schedule {
-                    profile_id: profile.id,
-                    profile_name: profile.name,
+                    profile_id: profile.id.clone(),
+                    profile_name: profile.name.clone(),
                     calendar: v(0),
                     keep: v(1).parse().map_err(|_| {
                         Error::Validation("Uchovávat: zadejte kladné číslo.".into())
@@ -4048,7 +4721,9 @@ impl App {
                         return Ok(Outcome::Suspend);
                     }
                     ConsoleKind::Read => {
-                        self.selected = 0;
+                        self.ui.console_db = database;
+                        self.filters[CONSOLE].clear();
+                        self.reset_cursor();
                         return Ok(Outcome::Close);
                     }
                 }
@@ -4161,6 +4836,7 @@ impl App {
             return;
         };
         let from_form = confirm.returns_to_form();
+        confirm.scroll = confirm.scroll.min(self.ui.preview_end.get());
         let restore = |app: &mut Self| {
             if from_form {
                 app.dialog = app.suspended.take();
@@ -4172,6 +4848,12 @@ impl App {
                 return;
             }
             K::Tab | K::BackTab | K::Left | K::Right => confirm.yes = !confirm.yes,
+            K::Up => confirm.scroll = confirm.scroll.saturating_sub(1),
+            K::Down => confirm.scroll = confirm.scroll.saturating_add(1),
+            K::PageUp => confirm.scroll = confirm.scroll.saturating_sub(6),
+            K::PageDown => confirm.scroll = confirm.scroll.saturating_add(6),
+            K::Home => confirm.scroll = 0,
+            K::End => confirm.scroll = self.ui.preview_end.get(),
             K::Char(c)
                 if confirm.required_name().is_some()
                     && !key.modifiers.intersects(M::CONTROL | M::ALT) =>
@@ -4181,11 +4863,16 @@ impl App {
             K::Backspace => {
                 confirm.typed.pop();
             }
-            K::Enter if !confirm.yes => {
-                restore(self);
-                return;
-            }
             K::Enter => {
+                if let Some(reason) = confirm.blocked(&self.session) {
+                    self.say(reason);
+                    restore(self);
+                    return;
+                }
+                if !confirm.yes {
+                    restore(self);
+                    return;
+                }
                 if confirm
                     .required_name()
                     .is_some_and(|name| name != confirm.typed)
@@ -4241,6 +4928,11 @@ impl App {
                         return;
                     }
                     Pending::Schedule(plan) => {
+                        if let Err(error) = self.validate_schedule(plan) {
+                            self.say(error.to_string());
+                            restore(self);
+                            return;
+                        }
                         match schedule::current_binary()
                             .and_then(|binary| schedule::install(plan, &binary))
                         {
@@ -4261,7 +4953,12 @@ impl App {
                     }
                     Pending::ConsoleWrite(database, sql) => {
                         match self.session.console(database, sql, true) {
-                            Ok(_) => self.suspended = None,
+                            Ok(_) => {
+                                self.ui.console_db = database.clone();
+                                self.filters[CONSOLE].clear();
+                                self.suspended = None;
+                                self.reset_cursor();
+                            }
                             Err(error) => self.say(error.to_string()),
                         }
                         return;
@@ -4452,38 +5149,39 @@ fn table_text(t: &TableDetail) -> String {
 }
 /// Page names for the top line; scrolls so the current page stays visible.
 fn page_bar(page: usize, width: usize) -> String {
-    let full: Vec<String> = PAGES
+    let keys = [
+        "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "v", "r", "F2", "=",
+    ];
+    let tabs: Vec<_> = PAGES
         .iter()
         .enumerate()
         .map(|(i, name)| {
             if i == page {
-                format!("[{name}]")
+                format!("{}[{name}]", keys[i])
             } else {
-                name.to_string()
+                format!("{} {name}", keys[i])
             }
         })
         .collect();
     let mut start = 0;
-    loop {
-        let shown = full[start..].join(" ");
-        let prefix = if start > 0 { "‹ " } else { "" };
-        let end = full[..=page].join(" ").chars().count();
-        let before = full[..start].join(" ").chars().count();
-        if start >= page || end - before + prefix.len() + 2 <= width {
-            let text = format!("{prefix}{shown}");
-            return if text.chars().count() > width {
-                format!(
-                    "{}›",
-                    text.chars()
-                        .take(width.saturating_sub(1))
-                        .collect::<String>()
-                )
-            } else {
-                text
-            };
-        }
+    while start < page && tabs[start..=page].join("  ").chars().count() + 4 > width {
         start += 1;
     }
+    let mut text = if start > 0 {
+        "‹ ".to_string()
+    } else {
+        " ".to_string()
+    };
+    for (i, tab) in tabs.iter().enumerate().skip(start) {
+        let space = if i == start { "" } else { "  " };
+        if text.chars().count() + space.len() + tab.chars().count() + 2 > width {
+            text.push_str(" ›");
+            break;
+        }
+        text.push_str(space);
+        text.push_str(tab);
+    }
+    text
 }
 /// Ctrl+M is not usable: terminals send it as CR, which crossterm reports as Enter.
 /// F9 and Alt+M are alternatives for terminals that capture F10 (e.g. GNOME Terminal).
@@ -4500,6 +5198,14 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
         width,
         height,
     )
+}
+
+fn job_result(title: &str, result: &std::result::Result<String, String>) -> String {
+    let (mark, text) = match result {
+        Ok(summary) => ("✓", summary),
+        Err(error) => ("✗", error),
+    };
+    format!("{mark} {}: {}", safe_text(title), safe_text(text))
 }
 
 #[cfg(test)]

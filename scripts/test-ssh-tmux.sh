@@ -1,22 +1,17 @@
 #!/usr/bin/env bash
 # A private sshd only inside each test container; no published port or host service changes.
 set -euo pipefail
-cd "$(dirname "$0")/.."
-for distro in ubuntu almalinux; do
-  if [[ "$distro" == ubuntu ]]; then image=docker.io/library/ubuntu:24.04; directory=dist/ubuntu-24.04; else image=docker.io/library/almalinux:9; directory=dist/almalinux-9.8; fi
-  podman run --rm --name "harbor-ssh-$distro" \
-    -e http_proxy -e https_proxy -e no_proxy -e HTTP_PROXY -e HTTPS_PROXY -e NO_PROXY \
-    -v "$PWD/$directory:/packages:ro,z" -v "$PWD/scripts:/tests:ro,z" \
-    "$image" bash -euc '
-      source /etc/os-release
-      export DEBIAN_FRONTEND=noninteractive HARBOR_TUI_BINARY=/usr/bin/harbor-tui
+source "$(dirname "$0")/package-test.sh"
+run_package_test ssh-tmux.log '
       if [[ "$ID" == ubuntu ]]; then
         apt-get update
-        apt-get install -y --no-install-recommends python3 passwd openssh-server openssh-client tmux /packages/harbor-tui_0.1.0-2_amd64.deb
+        apt-get install -y --no-install-recommends python3 passwd openssh-server openssh-client tmux "$TUI"
       else
-        dnf install -y python3 shadow-utils openssh-server openssh-clients tmux /packages/harbor-tui-0.1.0-2.el9.x86_64.rpm
+        dnf install -y python3 shadow-utils openssh-server openssh-clients tmux "$TUI"
       fi
       test ! -e /usr/bin/harbor
+      check_installed harbor-tui "$RELEASE"
+      test "$(harbor-tui --version)" = "harbor-tui $HARBOR_VERSION"
       # Unlock only the disposable container account; password login remains disabled.
       # The random password travels through stdin and is never printed or passed as an argument.
       python3 -c "import secrets; print(\"root:\" + secrets.token_urlsafe(32))" | chpasswd
@@ -37,5 +32,4 @@ for distro in ubuntu almalinux; do
       kill -0 "$server_pid"
       env -u DISPLAY -u WAYLAND_DISPLAY python3 /tests/test-ssh-tmux.py
       echo "PASS TUI-only installation, local tmux, SSH PTY, tmux over SSH, resize and terminal cleanup"
-    ' 2>&1 | tee "$directory/ssh-tmux.log"
-done
+' "$@"

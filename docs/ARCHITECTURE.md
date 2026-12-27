@@ -1,146 +1,150 @@
-# Harbor technický návrh
+# Architektura Harboru (pracovní verze po 0.6.1)
 
-Základ tvoří společné doménové jádro v Rustu a dva povinní klienti:
-desktopové GUI a terminálové TUI. Oba volají knihovnu jádra přímo.
-Nezavádět webový server, distribuované služby ani správu systémové služby MariaDB.
+Desktop a TUI jsou samostatné procesy nad stejnou knihovnou. Nepotřebují
+webový server, vlastní službu Harboru ani společný proces na pozadí. Volitelná
+správa **existující služby MariaDB** je oddělená od databázového spojení.
 
-## Struktura workspace
+## Kde hledat kód
 
-```text
-crates/
-  harbor-core/       modely, typované operace, backend, schopnosti účtu
-  harbor-desktop/    egui/eframe, UI stav, komponenty a vykreslování skinů
-  harbor-tui/        Ratatui/Crossterm, terminálový vstup, obrazovky a dialogy
-  harbor-themes/     sémantické palety, definice motivů bez závislosti na UI
-packaging/
-  deb/
-  rpm/
-tests/
-  integration/
-design/             návrhy a vizuální podklady
-docs/
-```
+| Část [workspace](../Cargo.toml) | Odpovědnost |
+| --- | --- |
+| [harbor-desktop](../crates/harbor-desktop/src/main.rs) → `harbor` | egui/eframe, [obrazovky a dialogy](../crates/harbor-desktop/src/ui.rs), nativní okno a ikona |
+| [harbor-tui](../crates/harbor-tui/src/main.rs) → `harbor-tui` | Ratatui/Crossterm, obsluha terminálu, [navigace a formuláře](../crates/harbor-tui/src/ui.rs) |
+| [harbor-core](../crates/harbor-core/src/lib.rs) | model, relace, MariaDB, simulace, správa hostitele, zálohy a CLI; bez závislosti na UI |
+| [harbor-themes](../crates/harbor-themes/src/lib.rs) | společné identifikátory motivů a palety; převod na barvy a komponenty provádí každý klient |
 
-Pokud to zjednoduší první verzi, definice motivů může být sdílený modul.
-Jádro ani terminálový klient nesmějí tranzitivně záviset na GUI knihovnách.
-Mapování palet na egui a Ratatui patří do příslušného klienta.
+Oba vstupní body nejprve předají argumenty [CLI](../crates/harbor-core/src/cli.rs).
+`backup`, `restore`, `inspect`, `verify` a `backups` proto nevyžadují grafickou relaci ani TTY.
+V interaktivním režimu má každé UI vlastní stav výběru, filtrů, formulářů
+a potvrzení. Stav připojení a načtená data drží `Session` v daném procesu.
 
-## Rust a databázové operace
+## Od akce uživatele k výsledku
 
-Navržené knihovny jsou egui/eframe, Ratatui/Crossterm, Tokio,
-SQLx s MySQL/MariaDB backendem, serde, tracing a podle potřeb thiserror.
-Verze ověřit společně, připnout
-toolchain a lockfile. Vyhnout se systémové závislosti na klientovi MariaDB,
-pokud není potřeba pro konkrétní chybějící funkci ovladače.
+1. UI předá [relaci](../crates/harbor-core/src/worker.rs) typovanou `Operation`.
+   `Worker` zpracovává požadavky v samostatném vlákně s Tokio. Zprávy obsahují
+   číslo generace připojení. Při změně serveru se rozpracované čtení ruší;
+   `poll` zahodí odpovědi předchozích generací.
+2. [Backend](../crates/harbor-core/src/backend.rs) používá SQLx s ovladačem MySQL
+   a rustls. Po připojení kontroluje MariaDB. Monitorovací pool má maximálně
+   **jedno spojení**, nejde o limit pro celý proces. `Backend::demo()` používá
+   stejný datový model, ale vrací ukázky v paměti. Chyba spojení demo neaktivuje.
+3. U obsazeného pracovníka může `Session` odložit čtení. Novější požadavek
+   stejného druhu nahrazuje starší. Zápisy `Apply`, spuštění úloh, konzole
+   a porovnání do této fronty nejdou. Během `Apply` pracovník odmítne přepnutí
+   serveru i odpojení.
+4. `Session::tick` přebírá `Response` nebo chybu, hlídá cíl detailu, obnovuje
+   snímek a po změně znovu načítá otevřené detaily. Výchozí interval obnovy
+   je 5 s. Pracovník má limit 15 s, pro Doktora 60 s a pro údržbu tabulek
+   30 minut. Jde o limity operací pracovníka, ne celé životnosti úloh na pozadí.
+   Po timeoutu zápisu nelze předpokládat, že server změnu neprovedl.
 
-`harbor-core` přijímá typovaná data, nikoli příkazy UI. Příklady operací:
-`connect`, `server_snapshot`, `list_databases`, `list_tables`, `list_accounts`,
-`account_grants`, `create_database`, `create_account`, `change_password`,
-`update_database_grants`, `list_processes`, `kill_query`.
+### Měření
 
-Jádro neimportuje egui, Ratatui ani Crossterm a neví, který skin je vybraný.
-SQL není rozptýlené
-v obsluze tlačítek. Zápisové operace validují parametry a pracují s minimálními
-potřebnými oprávněními; názvy objektů a účtů vyžadují vlastní bezpečné
-zpracování, protože SQL identifikátor není běžný vázaný parametr.
+Snímek čte stav, databáze, účty a procesy podle oprávnění. Při nedostupnosti
+`mysql.user` uvede omezení a zkusí `CURRENT_USER()`. Vlastní monitorovací
+spojení není v seznamu procesů. Přehled počtů tabulek a součtů
+`DATA_LENGTH + INDEX_LENGTH` používá mezipaměť s výchozím intervalem 60 s.
+To není měření volného místa na disku.
 
-Tokio runtime a databázový pool spravuje oddělená pracovní vrstva.
-Oba klienti dostávají výsledky přes zprávy; nepoužívají `block_on` uvnitř
-vykreslovací smyčky. Timeouty, zrušení práce a odpojení jsou součástí modelu.
-Změna vybraného profilu musí zabránit zobrazení opožděného výsledku
-z předchozího serveru. Pool je omezený a pravidelné dotazy se nehromadí.
+Pro QPS odečte backend od globálního `Questions` hodnotu `Questions` vlastní
+relace. [Rate::sample](../crates/harbor-core/src/model.rs) dělí rozdíl dvou
+takto upravených hodnot monotónním časem. Při změně ID spojení, poklesu uptime
+nebo čítače se rychlost nevypočte a historie začíná znovu. Graf obsahuje
+nejvýše 120 naměřených rychlostí. Dotazy jiných spojení včetně dalších úloh
+Harboru se započítávají.
 
-Demo backend používá stejnou strukturu dat a předvídatelné příklady.
-Připojený provoz nikdy nenahrazuje skutečná data demo hodnotami.
+### Provozní události
 
-## Metriky a dostupné schopnosti
+`Backend::snapshot_with_triage` doplní snímek o globální čítače, dostupné
+vazby zámků InnoDB (nejvýše 128), nejstarší transakci a údaje o replikaci
+a Galeře. [Pravidla](../crates/harbor-core/src/triage.rs) sestaví `Triage`:
+nálezy podle závažnosti, podklady, další krok, cíl navigace a omezení měření.
+Nález neobsahuje tělo SQL. Číslo relace slouží k navigaci, nikoli jako
+ověřený cíl zásahu. Detailní diagnostika se načítá na vyžádání.
 
-Pro QPS použít rozdíl vhodného globálního čítače dotazů mezi dvěma měřeními
-dělený skutečně uplynulým monotónním časem. Vybraný čítač, například
-`Questions`, zdokumentovat. Po restartu, resetu čítače nebo změně spojení
-založit nový úsek; první vzorek nezobrazovat jako vypočtenou rychlost.
-Uchovávat omezený počet vzorků. Přibližné velikosti tabulek neoznačovat
-jako přesné využití souborového systému.
+- Aktivní jsou viditelné relace `Query` a `Execute` včetně čekajících, bez
+  monitoru. `Threads_running` je globální a zahrnuje i monitor. Počet současných
+  dotazů od 30 s se liší od přírůstku `Slow_queries` za minutu.
+- Pro přírůstky jsou potřeba srovnatelné vzorky stejného spojení. První měření,
+  restart, vynulování čítačů nebo příliš krátký odstup mohou výpočet znemožnit.
+- `Session::triage` poskytuje přehled pro aktuální generaci spojení. Chybějící
+  nebo zastaralé podklady neznamenají nulový provoz. Harbor nevede trvalou
+  historii incidentů ani automaticky nespouští nápravu.
 
-Dostupné operace určují verze serveru a oprávnění aktuálního účtu.
-Chybějící globální přehled nebo systémové tabulky mají vést k částečnému
-zobrazení s vysvětlením, nikoli k pádu celého přehledu. Backend stále
-kontroluje chyby i tehdy, když UI operaci považovalo za dostupnou.
+Stejné nálezy zpracuje [desktopový přehled](../crates/harbor-desktop/src/ui/overview.rs)
+a [přehled TUI](../crates/harbor-tui/src/ui/cockpit.rs). Každý klient má vlastní
+[navigaci v desktopu](../crates/harbor-desktop/src/ui/workspace.rs) nebo
+[ovládání terminálu](../crates/harbor-tui/src/ui/workbench.rs).
 
-TLS pro vzdálená připojení nastavit výslovně na ověření identity; výchozí
-režim ovladače nepovažovat automaticky za bezpečný. Profily oddělit od
-tajemství, konfigurační soubory ukládat standardně podle XDG a zapisovat
-atomicky. Logy nezahrnují hesla, spojovací URL ani celý obsah citlivých SQL.
+## Změny, diagnostika a úlohy
 
-## Vzhledy a návrhy
+- [Model](../crates/harbor-core/src/model.rs) popisuje řízené změny jako `Change`.
+  [admin.rs](../crates/harbor-core/src/admin.rs) obsahuje mimo jiné pravidla
+  oprávnění a hodnot proměnných. [sql.rs](../crates/harbor-core/src/sql.rs)
+  připravuje SQL a náhled bez přihlašovacích tajemství. Potvrzení zobrazuje UI;
+  `Backend::apply` před provedením znovu kontroluje například cíl `KILL QUERY`.
+  Kontrola cíle a příkaz nejsou jedna atomická operace.
+- [diagnostics.rs](../crates/harbor-core/src/diagnostics.rs) zpracovává zámky,
+  výkon, replikaci i klasifikaci příkazu konzole. [console.rs](../crates/harbor-core/src/console.rs)
+  spouští jeden příkaz na vlastním spojení. Čtení používá `READ ONLY`, výsledek
+  má nejvýše 1 000 řádků. Příkazům začínajícím `SELECT` či `WITH` přidává
+  `max_statement_time=60`. Zrušení se pokusí provést `KILL QUERY` dalším spojením.
+- [compare.rs](../crates/harbor-core/src/compare.rs) samostatně načte oba servery,
+  porovná proměnné, účty s oprávněními a schéma a vrátí rozdíly i upozornění na
+  neúplné výsledky. Neporovnává obsah řádků.
+- [backup.rs](../crates/harbor-core/src/backup.rs) spouští úlohy `JobSpec`
+  s průběhem a možností zrušení. Záloha a obnova mají vlastní spojení, ověření
+  je lokální. ZIP obsahuje SQL soubory a nešifrovaný `manifest.json` formátu
+  `harbor-backup` verze 1. `inspect` čte jen manifest. Před vytvořením pevného
+  odkazu s výsledným názvem proběhne `verify` nad dočasným souborem. SHA-256
+  kontroluje obsah položek, ne důvěryhodnost zdroje.
+- Volitelná položka `retention` rozšiřuje formát 1 o otisky profilu, zdroje,
+  výběru a rozsahu objektů. CLI ji po dokončení zálohy používá při `--keep`.
+  Úlohy z UI ani spojení bez dostupného `server_uid` ji nepřidávají.
+  [Omezení retence](OPERATIONS.md#kdy-se-staré-zálohy-nemažou) nebrání čtení starších archivů.
+- `JobSpec::Preflight` i `Restore` ověří vybranou položku a podmínky na cílovém
+  serveru. Jen `Restore` pokračuje vytvořením databáze a provedením příkazů;
+  při nahrazení nejprve provede `DROP DATABASE`. Závěrečný `COMMIT` potvrdí
+  i poslední zápisy při `autocommit=0`, nezajistí však atomickou obnovu s DDL.
+- [schedule.rs](../crates/harbor-core/src/schedule.rs) generuje uživatelské
+  jednotky systemd `.service` a `.timer`. Nově instalované jednotky spouštějí
+  `backup --profile-id …` na stroji klienta s otiskem uloženého připojení
+  (`--profile-pin`). Při neshodě CLI zálohu nespustí. Nejde o správu systémové
+  služby MariaDB.
+- [host.rs](../crates/harbor-core/src/host.rs) má samostatný `HostWorker` pro
+  systemd, disk, logy a `zz-harbor.cnf`. Profil může přístup vypnout (výchozí),
+  spouštět příkazy lokálně nebo přes `ssh` v režimu `BatchMode=yes`. Zvýšení
+  oprávnění je volitelné (`sudo -n`, lokálně i `pkexec`). SSH netuneluje SQL.
 
-Typ `ThemeId` rozlišuje `Original`, `Terra`, `Clarity`, `Nocturne`.
-Téma zahrnuje sémantické barvy, písma, měřítko, zaoblení, rámečky a stíny.
-Výchozí tokeny jsou v `design/themes.json`. Layout přehledu může mít
-varianty `Standard` a `HeroMetric`, ale používá stále stejný datový model.
+## Profily, oprávnění a tajemství
 
-Pro TUI přidat výchozí `TurboClassic` a barevné adaptace čtyř témat.
-`design/tui-themes.json` popisuje palety a doporučené ANSI náhrady.
-TUI nepoužívá fonty, zaoblení ani stíny desktopu. Volbu tématu ukládat
-pro každé rozhraní zvlášť, profily připojení mají společné schéma.
-Při souběžném běhu klientů chránit konfiguraci před přepisem cizí změny.
+[ConfigStore](../crates/harbor-core/src/config.rs) načte `harbor/settings.json`
+pod absolutním `$XDG_CONFIG_HOME`, jinak pod `~/.config`. Při změně zamkne
+`settings.lock`, přečte aktuální stav a zapíše dočasný soubor, který po synchronizaci
+atomicky přejmenuje. `Settings` a `Profile` zachovávají neznámá pole. Starší
+profily bez ID získají při načtení stabilní identifikátor odvozený z názvu.
 
-Rozpracované formuláře, otevřený profil, výběr, filtry a stav spojení
-nepatří do objektu tématu. Přepnutí tématu pouze změní způsob vykreslení.
-Používat vlastní typografii a otevřená písma s přibalenou licencí, například
-Inter, Merriweather a Liberation Mono; nekopírovat ochranné známky ani
-proprietární fonty z předloh.
+Výchozí nový profil používá `harbor@localhost:3306`, TCP s `VerifyIdentity`
+a bez zapamatování hesla. Alternativou je výslovné testovací TCP bez TLS
+nebo Unix socket s absolutní cestou. Heslo není polem profilu. [Secret Service](../crates/harbor-core/src/secrets.rs)
+používá ID uloženého profilu, nikoli název. Zadané heslo má přednost před uloženým;
+pracovník ho ukládá až po úspěšném přihlášení. `pending_password_removals`
+obsahuje ID smazaných profilů, jejichž heslo se nepodařilo odstranit.
 
-Návrhy obsahují pouze pět referenčních obrazovek. Nastavení, potvrzení,
-chyby a prázdné stavy implementovat ve stejném systému komponent.
-Pokud kvůli použitelnosti upravíte rozměry, zachovejte charakter skinu
-a zaznamenejte důvod v dokumentaci.
+Příznak `read_only` je výchozně vypnutý. `Session` v UI blokuje `Apply`, obnovu,
+zápisy konzole, ovládání služby a zápis konfigurace. Obnovu blokuje i společný
+`start_job`, tedy také při spuštění z CLI. Kontrola bez zápisu zůstává
+dostupná. Vynucení oprávnění musí zajistit server a operační systém.
+Podrobnosti o heslech, souborech a obnově jsou v [provozní příručce](OPERATIONS.md).
 
-## Linuxové balíčky a ověřování
+## Vzhled a testy
 
-Pro DEB je vhodný kandidát cargo-deb; pro RPM cargo-generate-rpm nebo
-distribuční spec při potřebě složitějších pravidel. Způsob zvolit podle
-reálných závislostí GUI a možností cílové distribuce. Nastavení balíčků
-a skripty uchovávat v repozitáři, nevytvářet je ručně mimo projekt.
+`harbor-themes` vkládá [desktopové](../design/themes.json) a [terminálové](../design/tui-themes.json)
+palety pomocí `include_str!`. Změna palety vyžaduje nové sestavení. Desktop používá
+Liberation Sans, Serif a Mono ([licence](../crates/harbor-desktop/assets/FONT-LICENSE.txt)),
+ne písma pojmenovaná v grafické předloze. FigCraft a PNG jsou návrhové podklady,
+ne součást vykreslování. TUI má navíc výchozí motiv Turbo Classic.
 
-Desktopový balíček `harbor` a terminálový `harbor-tui` stavět samostatně
-pro každý cílový systém. TUI sestavení se nesmí opírat o výchozí workspace
-features, které přitáhnou egui nebo grafický backend. Ověřit i instalaci
-pouze `harbor-tui` na čistý server bez grafického prostředí.
-
-Nativní závislosti a glibc omezují přenositelnost i u programu napsaného
-v Rustu. Budovat samostatně na kompatibilním Ubuntu a AlmaLinux prostředí.
-Kontejner postačí pro část sestavení a databázových testů; spuštění GUI
-a integraci s desktopem ověřit na skutečném grafickém systému nebo VM.
-Otestovat Wayland a X11 tam, kde jsou v cílovém prostředí dostupné.
-
-CI zahrne `cargo fmt --check`, `cargo clippy` pro podporované cíle, testy
-jádra a integrační testy proti izolovaným MariaDB. Chování důležité pro
-bezpečnost a správnost má mít testy: TLS, oprávnění, zpracování identifikátorů,
-zápisové operace a reset čítačů. Vizuální kontrola musí projít všemi skiny
-obou klientů. Pro TUI přidat testy vstupu, resize, potvrzení změn a obnovy
-terminálu, včetně interaktivní SSH relace a tmux.
-
-## Dvě rozhraní nad jedním jádrem
-
-```text
-Desktop egui/eframe ──┐
-                     ├── harbor-core ── MariaDB
-TUI Ratatui/Crossterm ┘
-```
-
-TUI má vlastní stav navigace, fokus, formuláře a obsluhu terminálu,
-ale sdílí datové typy, validaci, databázové operace a pravidla oprávnění.
-Potvrzovací dialog zobrazí každý klient vlastními prostředky; samotné
-provedení změny a validace cíle patří do jádra.
-
-Smyčka TUI zpracovává vstup, resize a výsledky asynchronních operací.
-Vykreslování odlišit od síťové práce; při čekání na server zůstává funkční
-navigace a zrušení. Správu raw mode, alternativní obrazovky a kurzoru
-zapouzdřit do guardu, který obnoví terminál při ukončení a běžných chybách.
-Panic hook a obsluha zachytitelných signálů doplní řízený úklid.
-
-V aktivní TUI relaci nesmějí běžné logy rozbíjet obrazovku; používat
-redigovaný log mimo terminál. Při chybě bez TTY vypsat krátkou zprávu
-a skončit, nepřecházet do rozbité interaktivní relace. Podrobné požadavky
-na klávesy, barvy a chování jsou v `TUI.md`.
+Testy jsou u modulů, v [harbor-core/tests](../crates/harbor-core/tests/),
+[desktopovém UI](../crates/harbor-desktop/src/ui/tests.rs) a [TUI](../crates/harbor-tui/src/ui/tests.rs).
+Viz [postup kontrol a omezení balení](VALIDATION.md) a [ovládání terminálu](TUI.md).

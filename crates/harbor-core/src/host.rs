@@ -678,9 +678,43 @@ pub struct HostWorker {
     tx: mpsc::Sender<(u64, HostRequest)>,
     rx: mpsc::Receiver<(u64, Result<HostResponse>)>,
     generation: u64,
+    origin: Option<(u64, Profile)>,
+    status_requested: Option<Instant>,
+    verified_status: Option<(Instant, ServiceStatus)>,
     pub busy: bool,
+    pub write: bool,
 }
 impl HostWorker {
+    pub(crate) fn for_session(profile: &Profile, demo: bool, generation: u64) -> Self {
+        let mut worker = Self::new(profile.host.clone(), demo);
+        worker.origin = Some((generation, profile.clone()));
+        worker
+    }
+    /// A cached UI status alone isn't evidence that this worker's unit is stopped.
+    pub(crate) fn verified_stop(
+        &self,
+        generation: u64,
+        profile: &Profile,
+        displayed: &ServiceStatus,
+        now: Instant,
+    ) -> bool {
+        let Some((at, status)) = &self.verified_status else {
+            return false;
+        };
+        !self.busy
+            && self
+                .origin
+                .as_ref()
+                .is_some_and(|(g, p)| *g == generation && p == profile)
+            && now.duration_since(*at) <= Duration::from_secs(30)
+            && displayed == status
+            && status.unit == profile.host.service
+            && status.load == "loaded"
+            && status.active == "inactive"
+            && status.sub == "dead"
+            && status.pid == 0
+    }
+
     pub fn new(settings: HostSettings, demo: bool) -> Self {
         let (tx, requests) = mpsc::channel::<(u64, HostRequest)>();
         let (results, rx) = mpsc::channel();
@@ -704,28 +738,54 @@ impl HostWorker {
             tx,
             rx,
             generation: 0,
+            origin: None,
+            status_requested: None,
+            verified_status: None,
             busy: false,
+            write: false,
         }
     }
     pub fn send(&mut self, request: HostRequest) -> bool {
         if self.busy {
             return false;
         }
+        if matches!(
+            request,
+            HostRequest::Status { .. } | HostRequest::Control(_)
+        ) {
+            self.verified_status = None;
+        }
+        self.status_requested = matches!(request, HostRequest::Status { .. }).then(Instant::now);
         self.generation += 1;
+        self.write = matches!(
+            request,
+            HostRequest::Control(_) | HostRequest::WriteConfig { .. }
+        );
         self.busy = self.tx.send((self.generation, request)).is_ok();
+        if !self.busy {
+            self.write = false;
+        }
         self.busy
     }
     pub fn poll(&mut self) -> Option<Result<HostResponse>> {
         match self.rx.try_recv() {
             Ok((id, result)) if id == self.generation => {
                 self.busy = false;
+                self.write = false;
+                if let Some(at) = self.status_requested.take() {
+                    if let Ok(HostResponse::Status(status)) = &result {
+                        self.verified_status = Some((at, status.clone()));
+                    }
+                }
                 Some(result)
             }
             Ok(_) => None,
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => {
+                self.verified_status = None;
                 if self.busy {
                     self.busy = false;
+                    self.write = false;
                     Some(Err(Error::Worker))
                 } else {
                     None
@@ -790,7 +850,7 @@ impl DemoHost {
             }
             HostRequest::Logs { .. } => HostResponse::Logs(vec![
                 "2026-11-01T08:00:00+0100 demo mariadbd[4242]: [Note] Starting MariaDB 11.4 (demo)".into(),
-                "2026-11-01T08:00:01+0100 demo mariadbd[4242]: [Warning] Aborted connection 1842 to db: 'commerce' user: 'app' (Got timeout reading communication packets)".into(),
+                "2026-11-01T08:00:01+0100 demo mariadbd[4242]: [Warning] Aborted connection 12 to db: 'commerce' user: 'commerce_app' (Got timeout reading communication packets)".into(),
                 "2026-11-01T09:12:44+0100 demo mariadbd[4242]: [ERROR] Incorrect definition of table mysql.column_stats (demo)".into(),
                 "2026-11-01T09:13:00+0100 demo mariadbd[4242]: [Note] InnoDB: Buffer pool(s) load completed".into(),
             ]),

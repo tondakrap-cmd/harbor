@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{mysql::MySqlConnectOptions, Connection, MySqlConnection, Row};
 use std::{
+    collections::HashSet,
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -24,6 +25,7 @@ use zip::{write::SimpleFileOptions, AesMode, CompressionMethod, ZipArchive, ZipW
 pub const BACKUP_FORMAT: &str = "harbor-backup";
 pub const BACKUP_FORMAT_VERSION: u32 = 1;
 const MANIFEST: &str = "manifest.json";
+const MAX_MANIFEST_BYTES: u64 = 8 << 20;
 /// Rows are grouped into INSERT statements of about this size.
 const INSERT_BYTES: usize = 1 << 20;
 
@@ -44,6 +46,39 @@ pub struct Manifest {
     #[serde(default)]
     pub warnings: Vec<String>,
 }
+/// Optional v1 extension. Older readers ignore it, and backups without a
+/// trustworthy scope remain restorable but never authorize automatic deletion.
+#[derive(Serialize, Deserialize)]
+struct ArchiveRecord {
+    #[serde(flatten)]
+    manifest: Manifest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retention: Option<Retention>,
+}
+#[derive(Serialize, Deserialize)]
+struct Retention {
+    profile: String,
+    source: String,
+    selection: String,
+    coverage: String,
+}
+pub(crate) fn profile_pin(profile: &Profile) -> Result<String> {
+    digest(&(
+        &profile.id,
+        &profile.name,
+        &profile.transport,
+        &profile.user,
+        &profile.tls,
+        &profile.ca,
+        profile.read_only,
+        profile.remember_password,
+        &profile.host,
+    ))
+}
+fn digest(value: &impl Serialize) -> Result<String> {
+    let bytes = serde_json::to_vec(value).map_err(|e| file_error("identita zálohy", e))?;
+    Ok(hex(&Sha256::digest(bytes)))
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ManifestDatabase {
     pub name: String,
@@ -58,6 +93,27 @@ pub struct ManifestDatabase {
     /// Tables outside the consistent snapshot (MyISAM, Aria…).
     #[serde(default)]
     pub non_transactional: Vec<String>,
+}
+impl Manifest {
+    /// Archive-wide caveats for the confirmation dialog; no disk or server access.
+    pub fn restore_warnings(&self) -> Vec<String> {
+        let mut warnings: Vec<_> = self.warnings.iter().map(|s| safe_text(s)).collect();
+        let mut inconsistent = false;
+        for db in &self.databases {
+            if !db.non_transactional.is_empty() {
+                inconsistent = true;
+                warnings.push(format!(
+                    "Netransakční tabulky mimo konzistentní snímek ({}): {}.",
+                    safe_text(&db.name),
+                    safe_text(&db.non_transactional.join(", "))
+                ));
+            }
+        }
+        if !self.consistent && !inconsistent {
+            warnings.push("Záloha není konzistentní snímek.".into());
+        }
+        warnings
+    }
 }
 #[derive(Clone)]
 pub struct BackupRequest {
@@ -78,10 +134,31 @@ pub struct RestoreRequest {
     /// Drop an existing target database first.
     pub replace: bool,
 }
+impl RestoreRequest {
+    /// Local validation only. Use `JobSpec::Preflight` to also check the server.
+    pub fn validate_target(&self) -> Result<()> {
+        identifier(&self.target)?;
+        let normalized = self.target.to_lowercase();
+        // Legacy raw directory aliases do not reliably match SCHEMATA names.
+        if normalized.starts_with("#mysql50#") {
+            return Err(Error::Validation(
+                "Zadejte skutečný název cílové databáze bez prefixu #mysql50#.".into(),
+            ));
+        }
+        if Database::system_name(&normalized) {
+            return Err(Error::Validation(
+                "Do systémové databáze Harbor neobnovuje.".into(),
+            ));
+        }
+        Ok(())
+    }
+}
 #[derive(Clone)]
 pub enum JobSpec {
     Backup(BackupRequest),
     Restore(RestoreRequest),
+    /// Validate the archive and query server metadata only, even with `replace`.
+    Preflight(RestoreRequest),
     Verify {
         path: PathBuf,
         encryption: Option<Secret>,
@@ -95,8 +172,13 @@ impl JobSpec {
                 r.databases.join(", "),
                 file_label(&r.path)
             ),
-            Self::Restore(r) => format!(
-                "Obnova {} z {} do {}{}",
+            Self::Restore(r) | Self::Preflight(r) => format!(
+                "{} {} z {} do {}{}",
+                if self.is_restore() {
+                    "Obnova"
+                } else {
+                    "Kontrola obnovy"
+                },
                 r.database,
                 file_label(&r.path),
                 r.target,
@@ -215,10 +297,46 @@ impl Reporter {
 }
 /// Starts a job in its own thread. `options` is required for backup and restore.
 pub(crate) fn spawn(spec: JobSpec, options: Option<MySqlConnectOptions>) -> Job {
+    // Session jobs don't carry a saved profile id. Don't guess one from a label.
+    spawn_scoped(spec, options, None)
+}
+fn endpoint(options: &MySqlConnectOptions) -> String {
+    let address = if let Some(socket) = options.get_socket() {
+        socket.display().to_string()
+    } else {
+        let host = options.get_host().rsplit('@').next().unwrap_or_default();
+        format!("{host}:{}", options.get_port())
+    };
+    safe_text(&format!("{}@{address}", options.get_username()))
+}
+fn spawn_scoped(
+    spec: JobSpec,
+    options: Option<MySqlConnectOptions>,
+    scope: Option<Retention>,
+) -> Job {
     static NEXT: AtomicU64 = AtomicU64::new(1);
+    let endpoint = options
+        .as_ref()
+        .filter(|_| spec.needs_server())
+        .map(endpoint);
+    let title = safe_text(&spec.title());
+    let title = match &endpoint {
+        Some(address) => format!("{address} • {title}"),
+        None => title,
+    };
+    let path = match &spec {
+        JobSpec::Backup(r) => &r.path,
+        JobSpec::Restore(r) | JobSpec::Preflight(r) => &r.path,
+        JobSpec::Verify { path, .. } => path,
+    };
+    let archive = safe_text(&path.display().to_string());
+    let context = match endpoint {
+        Some(address) => format!("{address} • {archive}"),
+        None => archive,
+    };
     let job = Job {
         id: NEXT.fetch_add(1, Ordering::Relaxed),
-        title: spec.title(),
+        title,
         restore: spec.is_restore(),
         started: Instant::now(),
         state: Arc::new(Mutex::new(Progress {
@@ -237,11 +355,14 @@ pub(crate) fn spawn(spec: JobSpec, options: Option<MySqlConnectOptions>) -> Job 
             .enable_all()
             .build()
         {
-            Ok(runtime) => runtime.block_on(run(spec, options, &reporter)),
+            Ok(runtime) => runtime.block_on(run(spec, options, scope, &reporter)),
             Err(_) => Err(Error::Worker),
         };
         reporter.update(|p| {
-            p.result = Some(result.map_err(message));
+            p.result = Some(match result {
+                Ok(summary) => Ok(format!("{context} • {summary}")),
+                Err(error) => Err(format!("{context} • {}", message(error))),
+            });
             p.phase = if p.result.as_ref().is_some_and(|r| r.is_ok()) {
                 "Hotovo".into()
             } else {
@@ -253,7 +374,37 @@ pub(crate) fn spawn(spec: JobSpec, options: Option<MySqlConnectOptions>) -> Job 
 }
 /// Starts a job for a profile outside the UI session (command line, timers).
 pub fn start_job(spec: JobSpec, profile: Option<(&Profile, Secret)>) -> Result<Job> {
+    start_scoped_job(spec, profile, false)
+}
+pub(crate) fn start_scoped_job(
+    spec: JobSpec,
+    profile: Option<(&Profile, Secret)>,
+    all_visible: bool,
+) -> Result<Job> {
+    let scope = match (&spec, &profile) {
+        (JobSpec::Backup(request), Some((profile, _)))
+            if !profile.id.is_empty() && profile.name == request.profile =>
+        {
+            let mut names = request.databases.clone();
+            names.sort();
+            if all_visible {
+                names.clear();
+            }
+            Some(Retention {
+                profile: profile_pin(profile)?,
+                source: String::new(),
+                selection: digest(&(all_visible, names))?,
+                coverage: String::new(),
+            })
+        }
+        _ => None,
+    };
     let options = match profile {
+        Some((profile, _)) if profile.read_only && spec.is_restore() => {
+            return Err(Error::Validation(
+                "Profil je jen pro čtení; obnova je zakázána.".into(),
+            ))
+        }
         Some((profile, password)) => Some(crate::backend::connect_options(profile, &password)?),
         None if spec.needs_server() => {
             return Err(Error::Validation(
@@ -262,9 +413,14 @@ pub fn start_job(spec: JobSpec, profile: Option<(&Profile, Secret)>) -> Result<J
         }
         None => None,
     };
-    Ok(spawn(spec, options))
+    Ok(spawn_scoped(spec, options, scope))
 }
-async fn run(spec: JobSpec, options: Option<MySqlConnectOptions>, r: &Reporter) -> Result<String> {
+async fn run(
+    spec: JobSpec,
+    options: Option<MySqlConnectOptions>,
+    scope: Option<Retention>,
+    r: &Reporter,
+) -> Result<String> {
     let connect = || async {
         let options = options
             .clone()
@@ -281,19 +437,17 @@ async fn run(spec: JobSpec, options: Option<MySqlConnectOptions>, r: &Reporter) 
         }
         Ok::<_, Error>((conn, version))
     };
+    let dry_run = matches!(spec, JobSpec::Preflight(_));
     match spec {
         JobSpec::Backup(request) => {
             let (mut conn, version) = connect().await?;
-            let part = partial_path(&request.path);
-            let result = backup(&mut conn, &version, &request, &part, r).await;
-            if result.is_err() {
-                let _ = fs::remove_file(&part);
-            }
-            result
+            backup(&mut conn, &version, &request, scope, r).await
         }
-        JobSpec::Restore(request) => {
-            // Checksum first: a damaged archive must not leave a half-restored database.
-            let manifest = read_manifest(&request.path)?;
+        JobSpec::Restore(request) | JobSpec::Preflight(request) => {
+            request.validate_target()?;
+            // Keep this file open through replay; a rename must not swap in other SQL.
+            let mut archive = open_archive(&request.path)?;
+            let manifest = manifest_from(&mut archive)?;
             let entry = manifest
                 .databases
                 .iter()
@@ -303,19 +457,62 @@ async fn run(spec: JobSpec, options: Option<MySqlConnectOptions>, r: &Reporter) 
                         "Záloha neobsahuje databázi {}.",
                         safe_text(&request.database)
                     ))
-                })?
-                .clone();
-            verify_entry(&request.path, &manifest, &entry, &request.encryption, r)?;
-            let (mut conn, _) = connect().await?;
-            restore(&mut conn, &request, &entry, r).await
+                })?;
+            let stats = verify_entry(&mut archive, &manifest, entry, &request.encryption, r)?;
+            r.check()?;
+            let (mut conn, version) = connect().await?;
+            r.phase("Kontroluji cílový server…");
+            let exists = check_server(&mut conn, &request, entry, stats.largest).await?;
+            r.check()?;
+            let mut summary = if dry_run {
+                let mut plan = format!(
+                    "Kontrola bez změn: {} → {} ({}), {} tabulek, {} řádků, {} příkazů; server {}. Oprávnění a provedení SQL ověří až skutečná obnova do zkušební databáze.",
+                    safe_text(&entry.name), safe_text(&request.target),
+                    if exists { "při obnově bude smazána a nahrazena" } else { "nová databáze" },
+                    entry.tables, entry.rows, stats.count, safe_text(&version)
+                );
+                if stats.events > 0 {
+                    plan.push_str(&format!(" Události: {}. Před obnovou ověřte event_scheduler; aktivní události se mohou spustit.", stats.events));
+                }
+                if stats.has_definer {
+                    plan.push_str(" Ověřte účty DEFINER a jejich oprávnění.");
+                }
+                if request.target != entry.name {
+                    plan.push_str(
+                        " Výslovné odkazy na původní databázi v definicích objektů se nepřepisují.",
+                    );
+                }
+                plan
+            } else {
+                restore(
+                    &mut conn,
+                    &request,
+                    entry,
+                    &mut archive,
+                    &manifest,
+                    exists,
+                    r,
+                )
+                .await?
+            };
+            append_warnings(&mut summary, &manifest);
+            Ok(summary)
         }
         JobSpec::Verify { path, encryption } => verify(&path, &encryption, r),
     }
 }
-fn partial_path(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(".part");
-    PathBuf::from(name)
+/// Construct only after create_new succeeds: never unlink another job's partial file.
+struct PartialFile(PathBuf);
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+fn append_warnings(summary: &mut String, manifest: &Manifest) {
+    let warnings = manifest.restore_warnings();
+    if !warnings.is_empty() {
+        summary.push_str(&format!(" Upozornění: {}", warnings.join("; ")));
+    }
 }
 fn file_error(context: &str, error: impl std::fmt::Display) -> Error {
     Error::File(format!("{context}: {error}"))
@@ -339,15 +536,29 @@ fn text(row: &sqlx::mysql::MySqlRow, index: usize) -> Result<Option<String>> {
         return Ok(value);
     }
     let bytes: Option<Vec<u8>> = row.try_get(index)?;
-    Ok(bytes.map(|b| String::from_utf8_lossy(&b).into_owned()))
+    bytes
+        .map(|b| {
+            String::from_utf8(b).map_err(|_| {
+                Error::Validation("Server vrátil neplatné UTF-8; záloha by změnila data.".into())
+            })
+        })
+        .transpose()
 }
 /// One SQL file inside the archive: written through a SHA-256 hasher.
 struct Entry<'a> {
     zip: &'a mut ZipWriter<fs::File>,
     hash: Sha256,
+    inventory: Sha256,
     bytes: u64,
 }
 impl Entry<'_> {
+    // Hash identities and visible columns, never row counts or mutable data.
+    fn record(&mut self, kind: &str, name: &str) {
+        for field in [kind, name] {
+            self.inventory.update((field.len() as u64).to_be_bytes());
+            self.inventory.update(field.as_bytes());
+        }
+    }
     fn put(&mut self, text: &str) -> Result<()> {
         self.hash.update(text.as_bytes());
         self.bytes += text.len() as u64;
@@ -360,7 +571,7 @@ async fn backup(
     conn: &mut MySqlConnection,
     version: &str,
     request: &BackupRequest,
-    part: &Path,
+    mut scope: Option<Retention>,
     r: &Reporter,
 ) -> Result<String> {
     if request.databases.is_empty() {
@@ -381,6 +592,18 @@ async fn backup(
             "Heslo pro šifrování zálohy musí mít alespoň 8 znaků.".into(),
         ));
     }
+    if let Some(pin) = &mut scope {
+        // server_uid alone may be shared by instances on one host. Use the
+        // connected server (not the earlier discovery connection) and account.
+        let server: Option<String> = sqlx::query_scalar(
+            "SELECT SHA2(JSON_ARRAY(@@server_uid, @@hostname, @@server_id, @@datadir, CURRENT_USER()), 256) WHERE @@server_uid <> ''"
+        ).fetch_optional(&mut *conn).await.unwrap_or(None);
+        if let Some(server) = server {
+            pin.source = server;
+        } else {
+            scope = None;
+        }
+    }
     // Minimal SQL mode: SHOW CREATE output stays portable (no ANSI_QUOTES etc.).
     for statement in [
         "SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO'",
@@ -391,7 +614,15 @@ async fn backup(
         sqlx::raw_sql(statement).execute(&mut *conn).await?;
     }
     let mut databases = Vec::new();
+    let mut names = HashSet::new();
     for name in &request.databases {
+        identifier(name)?;
+        if !names.insert(name) {
+            return Err(Error::Validation(format!(
+                "Databáze {} je vybrána vícekrát.",
+                safe_text(name)
+            )));
+        }
         let found: Option<(String, String)> = sqlx::query_as(
             "SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=?",
         )
@@ -404,7 +635,9 @@ async fn backup(
                 safe_text(name)
             ))
         })?;
-        if ["information_schema", "performance_schema"].contains(&name.as_str()) {
+        if ["information_schema", "performance_schema"]
+            .contains(&name.to_ascii_lowercase().as_str())
+        {
             return Err(Error::Validation(format!(
                 "{name} je virtuální databáze serveru; nezálohuje se."
             )));
@@ -426,6 +659,8 @@ async fn backup(
     if let Some(parent) = request.path.parent() {
         fs::create_dir_all(parent).map_err(|e| file_error("adresář záloh", e))?;
     }
+    let mut part = request.path.as_os_str().to_owned();
+    part.push(".part");
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
         // Backups contain all data: readable by the owner only.
@@ -433,9 +668,10 @@ async fn backup(
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(part)
+            .open(&part)
             .map_err(|e| file_error("vytvoření souboru zálohy", e))?
     };
+    let part = PartialFile(PathBuf::from(part));
     let mut zip = ZipWriter::new(file);
     let password = request.encryption.clone();
     let options = || {
@@ -460,6 +696,7 @@ async fn backup(
         databases: Vec::new(),
         warnings: Vec::new(),
     };
+    let mut coverage = std::collections::BTreeMap::new();
     for (name, charset, collation) in &databases {
         r.check()?;
         let file_name = format!("{}.sql", archive_name(name));
@@ -468,10 +705,12 @@ async fn backup(
         let mut entry = Entry {
             zip: &mut zip,
             hash: Sha256::new(),
+            inventory: Sha256::new(),
             bytes: 0,
         };
         let stats = dump_database(conn, &mut entry, name, charset, collation, &manifest, r).await?;
         let (tables, rows, non_transactional, warnings) = stats;
+        coverage.insert(name, hex(&entry.inventory.finalize()));
         if !non_transactional.is_empty() {
             manifest.consistent = false;
         }
@@ -497,28 +736,44 @@ async fn backup(
             .unix_permissions(0o600),
     )
     .map_err(|e| file_error("zápis zálohy", e))?;
-    let json = serde_json::to_vec_pretty(&manifest).map_err(|e| file_error("manifest", e))?;
+    if let Some(pin) = &mut scope {
+        pin.coverage = digest(&coverage)?;
+    }
+    let record = ArchiveRecord {
+        manifest,
+        retention: scope,
+    };
+    let json = serde_json::to_vec_pretty(&record).map_err(|e| file_error("manifest", e))?;
+    let manifest = record.manifest;
     zip.write_all(&json)
         .map_err(|e| file_error("zápis zálohy", e))?;
     let file = zip.finish().map_err(|e| file_error("zápis zálohy", e))?;
     file.sync_all()
         .map_err(|e| file_error("uložení zálohy na disk", e))?;
     drop(file);
-    fs::rename(part, &request.path).map_err(|e| file_error("přejmenování zálohy", e))?;
+    // A complete, readable archive is required before publication and retention.
+    verify(&part.0, &request.encryption, r)?;
+    r.check()?;
+    // An atomic no-clobber publication in the same directory, even if another
+    // process created the destination while we were dumping.
+    fs::hard_link(&part.0, &request.path).map_err(|e| file_error("zveřejnění zálohy", e))?;
+    drop(part);
+    let dir = request
+        .path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::File::open(dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| file_error("uložení adresáře záloh", e))?;
     let size = fs::metadata(&request.path).map(|m| m.len()).unwrap_or(0);
     let mut summary = format!(
-        "Záloha uložena: {} ({}, {} databází, {} řádků).",
-        request.path.display(),
+        "Záloha uložena a ověřena ({}; {} databází, {} řádků).",
         human_bytes(size),
         manifest.databases.len(),
         manifest.databases.iter().map(|d| d.rows).sum::<u64>()
     );
-    if !manifest.consistent {
-        summary.push_str(" Netransakční tabulky nejsou v konzistentním snímku.");
-    }
-    if !manifest.warnings.is_empty() {
-        summary.push_str(&format!(" Upozornění: {}", manifest.warnings.join("; ")));
-    }
+    append_warnings(&mut summary, &manifest);
     Ok(summary)
 }
 /// File name inside the archive: unique and safe for any database name.
@@ -579,6 +834,9 @@ async fn dump_database(
     .fetch_all(&mut *conn)
     .await?;
     let mut warnings = Vec::new();
+    for (name, kind, _) in &objects {
+        out.record(kind, name);
+    }
     let mut non_transactional = Vec::new();
     let (mut tables, mut rows) = (0u64, 0u64);
     for (table, kind, engine) in objects.iter().filter(|(_, k, _)| k != "VIEW") {
@@ -636,6 +894,7 @@ async fn dump_database(
     .fetch_all(&mut *conn)
     .await?;
     for (routine, kind) in routines {
+        out.record(&kind, &routine);
         let kind = if kind == "FUNCTION" {
             "FUNCTION"
         } else {
@@ -657,6 +916,7 @@ async fn dump_database(
     .fetch_all(&mut *conn)
     .await?;
     for trigger in triggers {
+        out.record("TRIGGER", &trigger);
         let sql = format!("SHOW CREATE TRIGGER {db}.{}", quote_ident(&trigger));
         match show_create(conn, &sql, 2).await {
             Ok(create) => out.put(&format!(
@@ -673,6 +933,7 @@ async fn dump_database(
     .fetch_all(&mut *conn)
     .await?;
     for event in events {
+        out.record("EVENT", &event);
         let sql = format!("SHOW CREATE EVENT {db}.{}", quote_ident(&event));
         match show_create(conn, &sql, 3).await {
             Ok(create) => out.put(&format!(
@@ -698,13 +959,23 @@ async fn dump_rows(
     table: &str,
     r: &Reporter,
 ) -> Result<u64> {
-    let columns: Vec<(String, String)> = sqlx::query_as(
-        "SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND IS_GENERATED='NEVER' ORDER BY ORDINAL_POSITION",
+    let listed: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT COLUMN_NAME, DATA_TYPE, IS_GENERATED FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION",
     )
     .bind(database)
     .bind(table)
     .fetch_all(&mut *conn)
     .await?;
+    out.record("COLUMNS", table);
+    for (name, kind, generated) in &listed {
+        out.record(kind, name);
+        out.record("GENERATED", generated);
+    }
+    let columns: Vec<(String, String)> = listed
+        .into_iter()
+        .filter(|(_, _, generated)| generated == "NEVER")
+        .map(|(name, kind, _)| (name, kind))
+        .collect();
     if columns.is_empty() {
         return Ok(0);
     }
@@ -729,7 +1000,10 @@ async fn dump_rows(
     let mut since_check = 0u64;
     let mut stream = sqlx::raw_sql(&query).fetch(&mut *conn);
     while let Some(row) = stream.try_next().await? {
-        let tuple = text(&row, 0)?.unwrap_or_default();
+        let tuple = text(&row, 0)?.ok_or_else(|| Error::Validation(format!(
+            "Server nevytvořil SQL pro {}.{}, řádek {}. Zkontrolujte velikost dat a max_allowed_packet.",
+            safe_text(database), safe_text(table), count + 1
+        )))?;
         if batch.is_empty() {
             batch.push_str(&insert);
         } else {
@@ -775,37 +1049,90 @@ fn hex(bytes: &[u8]) -> String {
 // ---------------------------------------------------------------- reading archives
 
 pub fn read_manifest(path: &Path) -> Result<Manifest> {
+    manifest_from(&mut open_archive(path)?)
+}
+fn open_archive(path: &Path) -> Result<ZipArchive<fs::File>> {
     let file = fs::File::open(path).map_err(|e| file_error("otevření zálohy", e))?;
-    let mut archive = ZipArchive::new(file).map_err(|e| file_error("čtení archivu", e))?;
-    let mut entry = archive
+    ZipArchive::new(file).map_err(|e| file_error("čtení archivu", e))
+}
+fn manifest_from(archive: &mut ZipArchive<fs::File>) -> Result<Manifest> {
+    Ok(record_from(archive)?.manifest)
+}
+fn record_from(archive: &mut ZipArchive<fs::File>) -> Result<ArchiveRecord> {
+    let entry = archive
         .by_name(MANIFEST)
         .map_err(|_| Error::File("archiv není záloha Harboru (chybí manifest).".into()))?;
     let mut json = String::new();
     entry
+        .take(MAX_MANIFEST_BYTES + 1)
         .read_to_string(&mut json)
         .map_err(|e| file_error("čtení manifestu", e))?;
-    let manifest: Manifest =
+    if json.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(Error::File("Manifest přesahuje limit 8 MiB.".into()));
+    }
+    let record: ArchiveRecord =
         serde_json::from_str(&json).map_err(|e| file_error("neplatný manifest", e))?;
-    if manifest.format != BACKUP_FORMAT || manifest.format_version > BACKUP_FORMAT_VERSION {
+    let manifest = &record.manifest;
+    if manifest.format != BACKUP_FORMAT || manifest.format_version != BACKUP_FORMAT_VERSION {
         return Err(Error::File(format!(
             "nepodporovaný formát zálohy {} v{}.",
             safe_text(&manifest.format),
             manifest.format_version
         )));
     }
-    Ok(manifest)
+    if manifest.databases.is_empty() {
+        return Err(Error::File("Manifest neobsahuje žádnou databázi.".into()));
+    }
+    let mut names = HashSet::new();
+    let mut files = HashSet::new();
+    for db in &manifest.databases {
+        if identifier(&db.name).is_err()
+            || !names.insert(&db.name)
+            || !files.insert(db.file.as_str())
+            || !db.file.ends_with(".sql")
+            || db.file.contains(['/', '\\'])
+            || db.bytes == 0
+            || db.sha256.len() != 64
+            || !db.sha256.bytes().all(|c| c.is_ascii_hexdigit())
+            || [&db.charset, &db.collation]
+                .iter()
+                .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        {
+            return Err(Error::File(format!(
+                "Neplatný nebo duplicitní záznam v manifestu: {}.",
+                safe_text(&db.name)
+            )));
+        }
+        let index = archive
+            .index_for_name(&db.file)
+            .ok_or_else(|| Error::File(format!("V archivu chybí {}.", safe_text(&db.file))))?;
+        let file = archive
+            .by_index_raw(index)
+            .map_err(|e| file_error("čtení archivu", e))?;
+        if !file.is_file() || file.size() != db.bytes || file.encrypted() != manifest.encrypted {
+            return Err(Error::File(format!(
+                "Velikost nebo šifrování {} neodpovídá manifestu.",
+                safe_text(&db.file)
+            )));
+        }
+    }
+    if archive
+        .file_names()
+        .any(|name| name.ends_with(".sql") && !files.contains(name))
+    {
+        return Err(Error::File(
+            "V archivu je SQL soubor, který chybí v manifestu.".into(),
+        ));
+    }
+    Ok(record)
 }
-/// Opens the SQL file of one database (decrypting when needed) and passes a reader.
-fn with_entry<T>(
-    path: &Path,
+fn open_entry<'a>(
+    archive: &'a mut ZipArchive<fs::File>,
     manifest: &Manifest,
     entry: &ManifestDatabase,
     encryption: &Option<Secret>,
-    f: impl FnOnce(&mut dyn Read) -> Result<T>,
-) -> Result<T> {
-    let file = fs::File::open(path).map_err(|e| file_error("otevření zálohy", e))?;
-    let mut archive = ZipArchive::new(file).map_err(|e| file_error("čtení archivu", e))?;
-    let mut reader = if manifest.encrypted {
+) -> Result<impl Read + 'a> {
+    let reader = if manifest.encrypted {
         let password = encryption
             .as_ref()
             .filter(|p| !p.0.is_empty())
@@ -823,46 +1150,151 @@ fn with_entry<T>(
             .by_name(&entry.file)
             .map_err(|e| file_error("čtení archivu", e))?
     };
-    f(&mut reader)
+    Ok(reader.take(entry.bytes.saturating_add(1)))
+}
+#[derive(Default)]
+struct SqlStats {
+    count: u64,
+    largest: u64,
+    events: u64,
+    has_definer: bool,
+    rows: u64,
 }
 /// Recomputes the checksum of one database file and parses it into statements.
 fn verify_entry(
-    path: &Path,
+    archive: &mut ZipArchive<fs::File>,
     manifest: &Manifest,
     entry: &ManifestDatabase,
     encryption: &Option<Secret>,
     r: &Reporter,
-) -> Result<u64> {
+) -> Result<SqlStats> {
     r.phase(format!("Ověřuji {}", safe_text(&entry.name)));
     r.total(entry.bytes.max(1));
-    with_entry(path, manifest, entry, encryption, |reader| {
-        let mut hashing = HashingReader {
-            inner: reader,
-            hash: Sha256::new(),
-            bytes: 0,
-        };
-        let mut statements = Statements::new(BufReader::new(&mut hashing));
-        let mut count = 0u64;
-        let mut last = 0u64;
-        while let Some(statement) = statements.next_statement()? {
-            drop(statement);
-            count += 1;
-            if count % 200 == 0 {
-                r.check()?;
-                let consumed = statements.consumed;
-                r.advance(consumed - last);
-                last = consumed;
-            }
-        }
-        drop(statements);
-        if hashing.bytes != entry.bytes || hex(&hashing.hash.finalize()) != entry.sha256 {
+    let mut reader = open_entry(archive, manifest, entry, encryption)?;
+    let mut hashing = HashingReader {
+        inner: &mut reader,
+        hash: Sha256::new(),
+        bytes: 0,
+    };
+    let mut statements = Statements::new(BufReader::new(&mut hashing));
+    let mut stats = SqlStats::default();
+    let create = create_database_line(&entry.name, &entry.charset, &entry.collation);
+    let select = use_line(&entry.name);
+    let mut header = false;
+    let mut selected = false;
+    let mut footer = false;
+    let mut tables = 0;
+    let mut last = 0;
+    while let Some(statement) = statements.next_statement()? {
+        r.check()?;
+        stats.count += 1;
+        stats.largest = stats.largest.max(statement.len() as u64);
+        stats.events += u64::from(statement.starts_with("DROP EVENT IF EXISTS "));
+        stats.has_definer |= statement.starts_with("CREATE ") && statement.contains("DEFINER=");
+        // The manifest is not encrypted. A mismatched database name would leave
+        // the original USE in the replay and direct writes to the source instead.
+        if statement == create && !header {
+            header = true;
+        } else if statement == select && header && !selected {
+            selected = true;
+        } else if (!selected && !statement.starts_with("/*!"))
+            || statement.starts_with("USE ")
+            || statement.starts_with("CREATE DATABASE ")
+            || statement.starts_with("DROP DATABASE ")
+        {
             return Err(Error::File(format!(
-                "kontrolní součet souboru {} nesouhlasí — záloha je poškozená.",
+                "Hlavička SQL v {} neodpovídá databázi v manifestu.",
                 safe_text(&entry.file)
             )));
         }
-        Ok(count)
-    })
+        tables += u64::from(statement.starts_with("CREATE TABLE "));
+        stats.rows += insert_row_count(&statement)?;
+        footer = statement == "/*!40014 SET UNIQUE_CHECKS=1 */";
+        if statements.consumed - last >= 65536 {
+            r.advance(statements.consumed - last);
+            last = statements.consumed;
+        }
+    }
+    drop(statements);
+    if hashing.bytes != entry.bytes
+        || !hex(&hashing.hash.finalize()).eq_ignore_ascii_case(&entry.sha256)
+    {
+        return Err(Error::File(format!(
+            "kontrolní součet souboru {} nesouhlasí — záloha je poškozená.",
+            safe_text(&entry.file)
+        )));
+    }
+    if !selected || !footer || tables != entry.tables {
+        return Err(Error::File(format!(
+            "Neúplný SQL soubor {} nebo nesouhlasí počet tabulek.",
+            safe_text(&entry.file)
+        )));
+    }
+    if stats.rows != entry.rows || (entry.rows > 0 && stats.rows == 0) {
+        return Err(Error::File(format!(
+            "Počet řádků v {} neodpovídá manifestu (SQL {}, manifest {}).",
+            safe_text(&entry.file),
+            stats.rows,
+            entry.rows
+        )));
+    }
+    r.advance(entry.bytes - last);
+    Ok(stats)
+}
+/// Counts Harbor INSERT tuples so a tampered manifest cannot pass verification
+/// and then fail only after DROP DATABASE.
+fn insert_row_count(statement: &str) -> Result<u64> {
+    let Some(rest) = statement.strip_prefix("INSERT INTO ") else {
+        return Ok(0);
+    };
+    let Some(values) = rest.find(" VALUES") else {
+        return Err(Error::File("INSERT v záloze nemá klauzuli VALUES.".into()));
+    };
+    let sql = rest[values + " VALUES".len()..].trim_start();
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut rows = 0u64;
+    let mut depth = 0i32;
+    let mut quote = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if q == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'(' => {
+                if depth == 0 {
+                    rows += 1;
+                }
+                depth += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(Error::File("INSERT v záloze má poškozené VALUES.".into()));
+                }
+            }
+            _ => (),
+        }
+        i += 1;
+    }
+    if quote.is_some() || depth != 0 || rows == 0 {
+        return Err(Error::File("INSERT v záloze má poškozené VALUES.".into()));
+    }
+    Ok(rows)
 }
 struct HashingReader<'a> {
     inner: &'a mut dyn Read,
@@ -878,30 +1310,49 @@ impl Read for HashingReader<'_> {
     }
 }
 fn verify(path: &Path, encryption: &Option<Secret>, r: &Reporter) -> Result<String> {
-    let manifest = read_manifest(path)?;
+    let mut archive = open_archive(path)?;
+    let manifest = manifest_from(&mut archive)?;
     let mut statements = 0;
     for entry in &manifest.databases {
-        statements += verify_entry(path, &manifest, entry, encryption, r)?;
+        statements += verify_entry(&mut archive, &manifest, entry, encryption, r)?.count;
     }
-    Ok(format!(
-        "Záloha je v pořádku: {} databází, {} příkazů, kontrolní součty souhlasí (vytvořena {}, server {}).",
+    let mut summary = format!(
+        "Záloha je v pořádku: {} databází, {} příkazů, kontrolní součty souhlasí (vytvořena {}, server {}). Obnova na serveru nebyla provedena.",
         manifest.databases.len(),
         statements,
-        manifest.created_utc,
+        safe_text(&manifest.created_utc),
         safe_text(&manifest.server_version)
-    ))
+    );
+    append_warnings(&mut summary, &manifest);
+    Ok(summary)
 }
-async fn restore(
+async fn check_server(
     conn: &mut MySqlConnection,
     request: &RestoreRequest,
     entry: &ManifestDatabase,
-    r: &Reporter,
-) -> Result<String> {
-    identifier(&request.target)?;
-    if Database::system_name(&request.target) {
+    largest: u64,
+) -> Result<bool> {
+    let (read_only, packet): (u64, u64) = sqlx::query_as(
+        "SELECT CAST(@@global.read_only AS UNSIGNED), CAST(@@session.max_allowed_packet AS UNSIGNED)"
+    ).fetch_one(&mut *conn).await?;
+    if read_only != 0 {
         return Err(Error::Validation(
-            "Do systémové databáze Harbor neobnovuje.".into(),
+            "Cílový server je jen pro čtení (read_only). Vyberte zapisovatelný server.".into(),
         ));
+    }
+    if largest >= packet {
+        return Err(Error::Validation(format!(
+            "Největší příkaz má {largest} B; na cílovém serveru zvyšte max_allowed_packet (nyní {packet} B)."
+        )));
+    }
+    let collation: Option<String> = sqlx::query_scalar(
+        "SELECT COLLATION_NAME FROM information_schema.COLLATIONS WHERE COLLATION_NAME=? AND CHARACTER_SET_NAME=?"
+    ).bind(&entry.collation).bind(&entry.charset).fetch_optional(&mut *conn).await?;
+    if collation.is_none() {
+        return Err(Error::Validation(format!(
+            "Cílový server nepodporuje kombinaci {} / {}. Vyberte kompatibilní verzi MariaDB.",
+            entry.charset, entry.collation
+        )));
     }
     let exists: Option<String> = sqlx::query_scalar(
         "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=?",
@@ -915,20 +1366,61 @@ async fn restore(
             safe_text(&request.target)
         )));
     }
+    Ok(exists.is_some())
+}
+async fn restore(
+    conn: &mut MySqlConnection,
+    request: &RestoreRequest,
+    entry: &ManifestDatabase,
+    archive: &mut ZipArchive<fs::File>,
+    manifest: &Manifest,
+    exists: bool,
+    r: &Reporter,
+) -> Result<String> {
+    let reader = open_entry(archive, manifest, entry, &request.encryption)?;
     let target = quote_ident(&request.target);
-    if exists.is_some() {
+    r.check()?;
+    if exists {
         r.phase(format!("Mažu původní {}", safe_text(&request.target)));
         sqlx::raw_sql(&format!("DROP DATABASE {target}"))
             .execute(&mut *conn)
             .await?;
     }
-    sqlx::raw_sql(&create_database_line(
-        &request.target,
-        &entry.charset,
-        &entry.collation,
-    ))
-    .execute(&mut *conn)
-    .await?;
+    // No IF NOT EXISTS: a concurrently created database must not be reused.
+    let create = format!(
+        "CREATE DATABASE {target} CHARACTER SET {} COLLATE {}",
+        quote_ident(&entry.charset),
+        quote_ident(&entry.collation)
+    );
+    sqlx::raw_sql(&create)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| {
+            if exists {
+                Error::Job(format!(
+                    "Původní databáze {} byla smazána, vytvoření nové selhalo: {}",
+                    safe_text(&request.target),
+                    Error::from(e)
+                ))
+            } else {
+                Error::from(e)
+            }
+        })?;
+    replay(conn, request, entry, reader, r).await.map_err(|e| {
+        Error::Job(format!(
+            "{} Databáze {} zůstala částečně obnovená.",
+            message(e),
+            safe_text(&request.target)
+        ))
+    })
+}
+async fn replay(
+    conn: &mut MySqlConnection,
+    request: &RestoreRequest,
+    entry: &ManifestDatabase,
+    reader: impl Read,
+    r: &Reporter,
+) -> Result<String> {
     sqlx::raw_sql(&use_line(&request.target))
         .execute(&mut *conn)
         .await?;
@@ -936,106 +1428,77 @@ async fn restore(
     let original_use = use_line(&entry.name);
     r.phase(format!("Obnovuji {}", safe_text(&request.target)));
     r.total(entry.bytes.max(1));
-    let manifest = read_manifest(&request.path)?;
-    // Statements are read synchronously (zip) in a helper thread and executed
-    // asynchronously on `conn`.
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<(String, u64)>>(16);
-    let path = request.path.clone();
-    let encryption = request.encryption.clone();
-    let entry_owned = entry.clone();
-    let reader = std::thread::spawn(move || {
-        let result = with_entry(&path, &manifest, &entry_owned, &encryption, |reader| {
-            let mut statements = Statements::new(BufReader::new(reader));
-            while let Some(statement) = statements.next_statement()? {
-                if tx
-                    .blocking_send(Ok((statement, statements.consumed)))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            Ok(())
-        });
-        if let Err(error) = result {
-            let _ = tx.blocking_send(Err(error));
-        }
-    });
+    // Each job already has a dedicated thread. Stream one statement at a time.
+    let mut statements = Statements::new(BufReader::new(reader));
     let mut executed = 0u64;
-    let mut deferred: Vec<String> = Vec::new();
+    let mut inserted = 0u64;
+    let mut deferred = Vec::new();
     let mut last = 0u64;
-    let mut failure = None;
-    while let Some(item) = rx.recv().await {
-        let (statement, consumed) = match item {
-            Ok(item) => item,
-            Err(error) => {
-                failure = Some(error);
-                break;
-            }
-        };
-        if let Err(error) = r.check() {
-            failure = Some(error);
-            break;
-        }
-        r.advance(consumed - last);
-        last = consumed;
+    while let Some(statement) = statements.next_statement()? {
+        r.check()?;
+        r.advance(statements.consumed - last);
+        last = statements.consumed;
         let trimmed = statement.trim();
         if trimmed == original_create || trimmed == original_use {
             continue;
         }
         executed += 1;
-        if let Err(error) = sqlx::raw_sql(trimmed).execute(&mut *conn).await {
+        match sqlx::raw_sql(trimmed).execute(&mut *conn).await {
+            Ok(result) if trimmed.starts_with("INSERT INTO ") => inserted += result.rows_affected(),
+            Ok(_) => (),
             // A view may reference a view that comes later alphabetically.
-            if is_view(trimmed) && db_error(&error) == Some(1146) {
-                deferred.push(trimmed.to_string());
-                continue;
+            Err(error) if is_view(trimmed) && matches!(db_error(&error), Some(1146 | 1305)) => {
+                deferred.push((executed, statement));
             }
-            failure = Some(statement_error(executed, trimmed, error));
-            break;
+            Err(error) => return Err(statement_error(executed, error)),
         }
     }
-    drop(rx);
-    let _ = reader.join();
-    if let Some(error) = failure {
-        return Err(match error {
-            Error::Cancelled => Error::Job(format!(
-                "Obnova zrušena; databáze {} zůstala částečně obnovená.",
-                safe_text(&request.target)
-            )),
-            error => Error::Job(format!(
-                "{} Databáze {} zůstala částečně obnovená.",
-                message(error),
-                safe_text(&request.target)
-            )),
-        });
+    if inserted != entry.rows {
+        return Err(Error::Job(format!(
+            "Server potvrdil vložení {inserted} řádků, manifest uvádí {}.",
+            entry.rows
+        )));
     }
-    for _ in 0..5 {
-        if deferred.is_empty() {
-            break;
-        }
+    while !deferred.is_empty() {
+        let before = deferred.len();
         let mut still = Vec::new();
-        for statement in deferred {
+        for (number, statement) in deferred {
+            r.check()?;
             if let Err(error) = sqlx::raw_sql(&statement).execute(&mut *conn).await {
-                if db_error(&error) == Some(1146) {
-                    still.push(statement);
+                if matches!(db_error(&error), Some(1146 | 1305)) {
+                    still.push((number, statement));
                     continue;
                 }
-                return Err(statement_error(executed, &statement, error));
+                return Err(statement_error(number, error));
             }
+        }
+        if still.len() == before {
+            return Err(Error::File(format!(
+                "Pohled v příkazu č. {} odkazuje na chybějící tabulku, pohled nebo funkci.",
+                still[0].0
+            )));
         }
         deferred = still;
     }
-    if let Some(statement) = deferred.first() {
-        return Err(Error::File(format!(
-            "pohled nelze vytvořit, chybí tabulka, na kterou odkazuje: {}",
-            clip(statement, 120)
-        )));
-    }
+    // A server can default to autocommit=0. Affected rows alone do not prove
+    // that the last table's inserts will survive closing this connection.
+    r.check()?;
+    r.phase("Potvrzuji obnovu…");
+    sqlx::raw_sql("COMMIT")
+        .execute(&mut *conn)
+        .await
+        .map_err(|error| {
+            Error::Job(format!(
+                "Server nepotvrdil COMMIT; před opakováním ověřte obsah cíle. {}",
+                Error::from(error)
+            ))
+        })?;
     Ok(format!(
-        "Obnoveno do databáze {}: {} příkazů, {} tabulek, ≈ {} řádků.",
+        "Obnoveno do databáze {}: {} příkazů, {} tabulek, {} vložených řádků.",
         safe_text(&request.target),
         executed,
         entry.tables,
-        entry.rows
+        inserted
     ))
 }
 /// Error text without the variant prefix where it would repeat.
@@ -1062,20 +1525,9 @@ fn db_error(error: &sqlx::Error) -> Option<u16> {
         _ => None,
     }
 }
-fn statement_error(number: u64, statement: &str, error: sqlx::Error) -> Error {
-    Error::Job(format!(
-        "příkaz č. {number} selhal ({}): {}",
-        Error::from(error),
-        clip(statement, 120)
-    ))
-}
-fn clip(text: &str, max: usize) -> String {
-    let text = safe_text(&text.replace('\n', " "));
-    if text.chars().count() > max {
-        format!("{}…", text.chars().take(max).collect::<String>())
-    } else {
-        text
-    }
+fn statement_error(number: u64, error: sqlx::Error) -> Error {
+    // Statement text can include customer data and routine bodies.
+    Error::Job(format!("Příkaz č. {number} selhal: {}", Error::from(error)))
 }
 
 // ---------------------------------------------------------------- statement splitter
@@ -1124,6 +1576,9 @@ impl<R: BufRead> Statements<R> {
             self.consumed += n as u64;
             if n == 0 {
                 self.finished = true;
+                if self.block_comment {
+                    return Err(Error::File("Záloha končí uprostřed komentáře.".into()));
+                }
                 if self.quote.is_some() {
                     return Err(Error::File(
                         "záloha končí uprostřed textového řetězce — je neúplná.".into(),
@@ -1303,14 +1758,44 @@ pub fn backup_file_name(profile: &str, at: SystemTime) -> String {
         .replace('T', "-");
     format!("{}-{compact}.zip", slug(profile))
 }
-/// Deletes the oldest `<slug>-YYYYMMDD-HHMMSS.zip` files beyond `keep`. Other files in
-/// the directory are never touched.
+/// Keep at least `keep` backups of the newest pinned source and selection.
+/// Historical archives lacking identity metadata never count towards retention.
 pub fn prune_backups(dir: &Path, profile: &str, keep: usize) -> Result<Vec<PathBuf>> {
+    Ok(prune_matching(dir, profile, keep, None, None)?.0)
+}
+pub(crate) fn prune_after_backup(
+    dir: &Path,
+    profile: &Profile,
+    keep: usize,
+    current: &Path,
+    encryption: Option<Secret>,
+) -> Result<(Vec<PathBuf>, Option<&'static str>)> {
+    prune_matching(
+        dir,
+        &profile.name,
+        keep,
+        Some((current, profile_pin(profile)?)),
+        encryption,
+    )
+}
+fn prune_matching(
+    dir: &Path,
+    profile: &str,
+    keep: usize,
+    current: Option<(&Path, String)>,
+    encryption: Option<Secret>,
+) -> Result<(Vec<PathBuf>, Option<&'static str>)> {
     let prefix = format!("{}-", slug(profile));
-    let mut ours: Vec<PathBuf> = fs::read_dir(dir)
+    let mut candidates: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(|e| file_error("adresář záloh", e))?
         .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .map(|e| e.path())
+        .filter(|p| {
+            current
+                .as_ref()
+                .is_none_or(|(newest, _)| p.as_path() <= *newest)
+        })
         .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
@@ -1326,14 +1811,103 @@ pub fn prune_backups(dir: &Path, profile: &str, keep: usize) -> Result<Vec<PathB
                 })
         })
         .collect();
-    // The timestamp in the name sorts chronologically.
-    ours.sort();
-    let excess = ours.len().saturating_sub(keep.max(1));
-    let removed: Vec<PathBuf> = ours.into_iter().take(excess).collect();
+    candidates.sort();
+    // A partial dump or a different profile sharing the same slug must never
+    // displace a good full backup. In CLI mode pin the just-verified archive.
+    let mut baseline: Option<Retention> = None;
+    let mut ours = Vec::new();
+    let unverified = || {
+        Ok((
+            Vec::new(),
+            Some("Nelze potvrdit zdroj nebo úplnost nové zálohy."),
+        ))
+    };
+    for path in candidates.into_iter().rev() {
+        if baseline.is_none() && current.as_ref().is_some_and(|(p, _)| *p != path) {
+            return unverified();
+        }
+        let Ok(record) = open_archive(&path).and_then(|mut archive| record_from(&mut archive))
+        else {
+            if baseline.is_none() {
+                return unverified();
+            }
+            continue;
+        };
+        if record.manifest.profile != profile {
+            continue;
+        }
+        let Some(pin) = record.retention.filter(|pin| {
+            [&pin.profile, &pin.source, &pin.selection, &pin.coverage]
+                .iter()
+                .all(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                && record.manifest.warnings.is_empty()
+        }) else {
+            if baseline.is_none() {
+                return unverified();
+            }
+            continue;
+        };
+        if let Some(first) = &baseline {
+            if first.profile != pin.profile
+                || first.source != pin.source
+                || first.selection != pin.selection
+            {
+                continue;
+            }
+            if first.coverage != pin.coverage {
+                // Lost privileges and intentional schema changes can look the
+                // same. Don't rotate even earlier runs of the reduced selection.
+                return Ok((Vec::new(), Some("Změnil se rozsah databází, objektů nebo sloupců. Zkontrolujte oprávnění a změny schématu.")));
+            }
+        } else {
+            if current
+                .as_ref()
+                .is_some_and(|(_, expected)| *expected != pin.profile)
+            {
+                return unverified();
+            }
+            baseline = Some(pin);
+        }
+        ours.push(path);
+    }
+    if baseline.is_none() {
+        return unverified();
+    }
+    let keep_n = keep.max(1);
+    if ours.len() > keep_n {
+        for path in ours.iter().take(keep_n) {
+            if let Some(reason) = retained_archive_problem(path, encryption.as_ref()) {
+                return Ok((Vec::new(), Some(reason)));
+            }
+        }
+    }
+    let removed: Vec<PathBuf> = ours.into_iter().skip(keep_n).rev().collect();
     for path in &removed {
         fs::remove_file(path).map_err(|e| file_error("mazání staré zálohy", e))?;
     }
-    Ok(removed)
+    Ok((removed, None))
+}
+fn silent_reporter() -> Reporter {
+    Reporter {
+        state: Arc::new(Mutex::new(Progress::default())),
+        cancel: Arc::new(AtomicBool::new(false)),
+    }
+}
+fn retained_archive_problem(path: &Path, encryption: Option<&Secret>) -> Option<&'static str> {
+    let Ok(mut archive) = open_archive(path) else {
+        return Some("Nelze ověřit zálohy, které by zůstaly po promazání.");
+    };
+    let Ok(record) = record_from(&mut archive) else {
+        return Some("Nelze ověřit zálohy, které by zůstaly po promazání.");
+    };
+    if record.manifest.encrypted && encryption.is_none() {
+        return Some("Šifrovanou zálohu nelze před promazáním ověřit bez hesla.");
+    }
+    let encryption = encryption.cloned();
+    if verify(path, &encryption, &silent_reporter()).is_err() {
+        return Some("Starší záloha v limitu uchování neprošla ověřením obsahu.");
+    }
+    None
 }
 /// "2026-11-01T14:03:00Z" without a date library (civil-from-days).
 pub fn utc_timestamp(at: SystemTime) -> String {
@@ -1422,7 +1996,8 @@ mod tests {
             fs::write(dir.join(name), b"x").unwrap();
         }
         let removed = prune_backups(&dir, "Prod", 2).unwrap();
-        assert_eq!(removed, vec![dir.join("prod-20260101-000000.zip")]);
+        // The filename alone isn't proof that a file belongs to this profile.
+        assert!(removed.is_empty());
         assert!(
             dir.join("prod-ruční.zip").exists() && dir.join("jiny-20250101-000000.zip").exists()
         );

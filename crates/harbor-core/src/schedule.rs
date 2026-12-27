@@ -3,6 +3,8 @@
 use crate::*;
 use std::{
     fs,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -62,7 +64,16 @@ fn systemd_arg(value: &str) -> Result<String> {
 }
 /// The service and timer unit files (text) for a schedule.
 pub fn render_units(schedule: &Schedule, binary: &Path) -> Result<(String, String)> {
-    if schedule.profile_id.is_empty() {
+    // A preview for a saved profile shows the exact pin that will be
+    // installed. Offline previews remain possible; install requires a match.
+    let settings = ConfigStore::standard()?.load()?;
+    if settings.profile(&schedule.profile_id).is_some() {
+        return pinned_units(schedule, binary, &settings);
+    }
+    render(schedule, binary, None)
+}
+fn render(schedule: &Schedule, binary: &Path, pin: Option<String>) -> Result<(String, String)> {
+    if schedule.profile_id.trim().is_empty() || schedule.profile_id.starts_with("--") {
         return Err(Error::Validation(
             "Plán potřebuje uložený profil (uložte ho v Připojení).".into(),
         ));
@@ -78,6 +89,21 @@ pub fn render_units(schedule: &Schedule, binary: &Path) -> Result<(String, Strin
             "Počet uchovávaných záloh musí být alespoň 1.".into(),
         ));
     }
+    for path in [
+        Some(binary),
+        Some(schedule.dir.as_path()),
+        schedule.password_file.as_deref(),
+        schedule.encryption_file.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !path.is_absolute() || path.to_str().is_none() {
+            return Err(Error::Validation(
+                "Plán vyžaduje absolutní cesty v UTF-8 (program, zálohy i hesla).".into(),
+            ));
+        }
+    }
     let mut args = vec![
         binary.display().to_string(),
         "backup".into(),
@@ -89,8 +115,19 @@ pub fn render_units(schedule: &Schedule, binary: &Path) -> Result<(String, Strin
         schedule.keep.to_string(),
     ];
     if !schedule.databases.is_empty() {
+        let mut names = std::collections::HashSet::new();
         for name in &schedule.databases {
             identifier(name)?;
+            if name.contains(',')
+                || name.trim() != name
+                || name.starts_with("--")
+                || !names.insert(name)
+            {
+                return Err(Error::Validation(format!(
+                    "Nejednoznačný nebo opakovaný název databáze v plánu: {}.",
+                    safe_text(name)
+                )));
+            }
         }
         args.push("--databases".into());
         args.push(schedule.databases.join(","));
@@ -102,6 +139,10 @@ pub fn render_units(schedule: &Schedule, binary: &Path) -> Result<(String, Strin
     if let Some(file) = &schedule.encryption_file {
         args.push("--encrypt-password-file".into());
         args.push(file.display().to_string());
+    }
+    if let Some(pin) = pin {
+        args.push("--profile-pin".into());
+        args.push(pin);
     }
     let exec = args
         .iter()
@@ -139,7 +180,7 @@ pub fn render_units(schedule: &Schedule, binary: &Path) -> Result<(String, Strin
 /// Checks an OnCalendar expression with `systemd-analyze calendar`.
 pub fn validate_calendar(calendar: &str) -> Result<()> {
     let output = Command::new("systemd-analyze")
-        .args(["calendar", "--iterations=1", calendar.trim()])
+        .args(["calendar", "--iterations=1", "--", calendar.trim()])
         .output()
         .map_err(|_| {
             Error::Unsupported("systemd není k dispozici (chybí systemd-analyze).".into())
@@ -153,19 +194,44 @@ pub fn validate_calendar(calendar: &str) -> Result<()> {
         )))
     }
 }
-/// Writes the unit files into `dir` (atomically) and returns their paths.
+fn validate_unit_name(name: &str) -> Result<()> {
+    if name.strip_prefix("harbor-backup-").is_some_and(|slug| {
+        !slug.is_empty()
+            && slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }) {
+        Ok(())
+    } else {
+        Err(Error::Validation("Neplatný název plánu.".into()))
+    }
+}
+/// Writes each unit atomically into `dir` and returns their paths.
 pub fn write_units(
     dir: &Path,
     name: &str,
     service: &str,
     timer: &str,
 ) -> Result<(PathBuf, PathBuf)> {
+    validate_unit_name(name)?;
     fs::create_dir_all(dir).map_err(|e| Error::File(format!("adresář systemd: {e}")))?;
     let write = |suffix: &str, text: &str| -> Result<PathBuf> {
         let path = dir.join(format!("{name}.{suffix}"));
-        let temporary = dir.join(format!(".{name}.{suffix}.tmp"));
-        fs::write(&temporary, text).map_err(|e| Error::File(format!("zápis {suffix}: {e}")))?;
-        fs::rename(&temporary, &path).map_err(|e| Error::File(format!("zápis {suffix}: {e}")))?;
+        let temporary = dir.join(format!(".{name}.{suffix}.{}.tmp", std::process::id()));
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|e| Error::File(format!("zápis {suffix}: {e}")))?;
+        if let Err(error) = file
+            .write_all(text.as_bytes())
+            .and_then(|_| file.sync_all())
+            .and_then(|_| fs::rename(&temporary, &path))
+        {
+            let _ = fs::remove_file(&temporary);
+            return Err(Error::File(format!("zápis {suffix}: {error}")));
+        }
         Ok(path)
     };
     Ok((write("service", service)?, write("timer", timer)?))
@@ -186,18 +252,57 @@ fn systemctl(args: &[&str]) -> Result<String> {
         )))
     }
 }
+fn pinned_units(
+    schedule: &Schedule,
+    binary: &Path,
+    settings: &Settings,
+) -> Result<(String, String)> {
+    let saved = settings
+        .profile(&schedule.profile_id)
+        .filter(|p| p.name == schedule.profile_name)
+        .ok_or_else(|| {
+            Error::Validation(
+                "Plán neodpovídá uloženému profilu. Znovu načtěte profil a ověřte připojení."
+                    .into(),
+            )
+        })?;
+    saved.validate()?;
+    render(schedule, binary, Some(backup::profile_pin(saved)?))
+}
 /// Installs and starts the timer. Returns a note for the user.
 pub fn install(schedule: &Schedule, binary: &Path) -> Result<String> {
+    let (service, timer) = pinned_units(schedule, binary, &ConfigStore::standard()?.load()?)?;
     validate_calendar(&schedule.calendar)?;
-    for file in [&schedule.password_file, &schedule.encryption_file]
-        .into_iter()
-        .flatten()
-    {
+    if let Some(file) = &schedule.password_file {
         cli::read_secret_file(file)?;
     }
-    let (service, timer) = render_units(schedule, binary)?;
+    if let Some(file) = &schedule.encryption_file {
+        if cli::read_secret_file(file)?.0.chars().count() < 8 {
+            return Err(Error::Validation(
+                "Heslo pro šifrování zálohy musí mít alespoň 8 znaků.".into(),
+            ));
+        }
+    }
     let name = unit_name(&schedule.profile_name);
-    write_units(&unit_dir(), &name, &service, &timer)?;
+    let dir = unit_dir();
+    // Distinct profile labels can normalize to the same unit name.
+    let path = dir.join(format!("{name}.service"));
+    if path
+        .try_exists()
+        .map_err(|e| Error::File(format!("kontrola plánu: {e}")))?
+    {
+        let old = fs::read_to_string(path).map_err(|e| Error::File(format!("čtení plánu: {e}")))?;
+        let id = format!(" \"--profile-id\" {} ", systemd_arg(&schedule.profile_id)?);
+        if !old
+            .lines()
+            .any(|s| s.starts_with("ExecStart=") && s.contains(&id))
+        {
+            return Err(Error::Validation(format!(
+                "Plán {name} už existuje pro jiný profil. Zvolte odlišný název profilu."
+            )));
+        }
+    }
+    write_units(&dir, &name, &service, &timer)?;
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", "--now", &format!("{name}.timer")])?;
     let mut note = format!("Plán {name} je aktivní ({}).", schedule.calendar.trim());
@@ -208,10 +313,8 @@ pub fn install(schedule: &Schedule, binary: &Path) -> Result<String> {
 }
 /// Stops the timer and removes both unit files.
 pub fn remove(name: &str) -> Result<()> {
-    if !name.starts_with("harbor-backup-") || name.contains('/') {
-        return Err(Error::Validation("Neplatný název plánu.".into()));
-    }
-    let _ = systemctl(&["disable", "--now", &format!("{name}.timer")]);
+    validate_unit_name(name)?;
+    systemctl(&["disable", "--now", &format!("{name}.timer")])?;
     let dir = unit_dir();
     for suffix in ["timer", "service"] {
         let path = dir.join(format!("{name}.{suffix}"));
@@ -219,7 +322,7 @@ pub fn remove(name: &str) -> Result<()> {
             fs::remove_file(&path).map_err(|e| Error::File(format!("mazání {suffix}: {e}")))?;
         }
     }
-    let _ = systemctl(&["daemon-reload"]);
+    systemctl(&["daemon-reload"])?;
     Ok(())
 }
 /// Harbor timers found in the user unit directory.
@@ -287,6 +390,28 @@ mod tests {
         }
     }
     #[test]
+    fn timer_is_bound_to_the_saved_connection() {
+        let plan = schedule();
+        let binary = Path::new("/usr/bin/harbor-tui");
+        let mut settings = Settings::default();
+        assert!(pinned_units(&plan, binary, &settings).is_err());
+        settings.profiles.push(Profile {
+            id: plan.profile_id.clone(),
+            name: plan.profile_name.clone(),
+            ..Default::default()
+        });
+        let (service, _) = pinned_units(&plan, binary, &settings).unwrap();
+        assert!(service.contains("\"--profile-pin\""));
+        let pin = backup::profile_pin(&settings.profiles[0]).unwrap();
+        assert!(service.contains(&pin));
+        settings.profiles[0].transport = Transport::Unix {
+            path: "/tmp/different.sock".into(),
+        };
+        assert_ne!(backup::profile_pin(&settings.profiles[0]).unwrap(), pin);
+        settings.profiles[0].name = "different".into();
+        assert!(pinned_units(&plan, binary, &settings).is_err());
+    }
+    #[test]
     fn units_quote_arguments_for_systemd() {
         let (service, timer) = render_units(&schedule(), Path::new("/usr/bin/harbor-tui")).unwrap();
         assert!(service.contains(
@@ -304,13 +429,27 @@ mod tests {
         let mut bad = schedule();
         bad.dir = PathBuf::from("/tmp/a\nExecStart=/bin/rm");
         assert!(render_units(&bad, Path::new("/x")).is_err());
+        bad.dir = PathBuf::from("relative");
+        assert!(render_units(&bad, Path::new("/x")).is_err());
+        for names in [vec!["a,b"], vec!["a", "a"], vec![" a"]] {
+            let mut bad = schedule();
+            bad.databases = names.into_iter().map(String::from).collect();
+            assert!(render_units(&bad, Path::new("/x")).is_err());
+        }
     }
     #[test]
     fn written_units_are_listed() {
         let dir = std::env::temp_dir().join(format!("harbor-units-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let (service, timer) = render_units(&schedule(), Path::new("/usr/bin/harbor-tui")).unwrap();
-        write_units(&dir, "harbor-backup-produkce-100", &service, &timer).unwrap();
+        assert!(write_units(&dir, "../other", &service, &timer).is_err());
+        let (service_path, _) =
+            write_units(&dir, "harbor-backup-produkce-100", &service, &timer).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(service_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         fs::write(dir.join("other.timer"), "[Timer]\nOnCalendar=daily\n").unwrap();
         let listed = list_in(&dir, false);
         assert_eq!(listed.len(), 1);
@@ -339,7 +478,15 @@ mod systemd_check {
             password_file: None,
             encryption_file: None,
         };
-        let (service, timer) = render_units(&plan, &binary).unwrap();
+        let settings = Settings {
+            profiles: vec![Profile {
+                id: plan.profile_id.clone(),
+                name: plan.profile_name.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (service, timer) = pinned_units(&plan, &binary, &settings).unwrap();
         write_units(
             Path::new(&dir),
             &unit_name(&plan.profile_name),

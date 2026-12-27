@@ -843,20 +843,20 @@ pub fn evaluate_health(f: &HealthFacts) -> Vec<Finding> {
         );
     }
     if let Some(used) = f.max_used_connections {
-        if f.max_connections > 0 && used * 100 >= f.max_connections * 85 {
+        if f.max_connections > 0 && u128::from(used) * 100 >= u128::from(f.max_connections) * 85 {
             add(
                 Severity::Warning,
                 "Spojení se blíží limitu",
                 format!(
-                    "Nejvíc současně {used} z {} povolených spojení (od startu).",
+                    "Zaznamenané maximum {used}, současný limit {} spojení.",
                     f.max_connections
                 ),
-                "Zvyšte max_connections (pozor na paměť) nebo zkontrolujte, zda aplikace spojení vrací (pooling).",
+                "Ověřte současné využití a zda aplikace spojení vrací. Před zvýšením max_connections prověřte rezervu RAM.",
             );
         }
     }
     if let (Some(total), Some(aborted)) = (f.connections_total, f.aborted_connects) {
-        if total >= 100 && aborted * 10 >= total {
+        if total >= 100 && aborted >= total.div_ceil(10) {
             add(
                 Severity::Warning,
                 "Mnoho neúspěšných připojení",
@@ -866,20 +866,20 @@ pub fn evaluate_health(f: &HealthFacts) -> Vec<Finding> {
         }
     }
     if let (Some(reads), Some(requests)) = (f.buffer_pool_reads, f.buffer_pool_read_requests) {
-        if requests >= 100_000 && reads * 100 > requests {
+        if requests >= 100_000 && reads > requests / 100 {
             add(
                 Severity::Warning,
-                "Buffer pool nestačí",
+                "Časté čtení mimo buffer pool",
                 format!(
                     "{:.2} % čtení InnoDB muselo jít na disk.",
                     reads as f64 * 100.0 / requests as f64
                 ),
-                "Zvyšte innodb_buffer_pool_size (Proměnné), pokud to dovolí RAM.",
+                "Zkontrolujte zahřátí cache a velké skeny. Teprve při trvalém tlaku a rezervě RAM zvažte zvýšení innodb_buffer_pool_size.",
             );
         }
     }
     if let (Some(pool), Some(data)) = (f.buffer_pool_size, f.innodb_bytes) {
-        if data > pool * 2 && pool <= 128 * 1_048_576 {
+        if pool <= 128 * 1_048_576 && data > pool * 2 {
             add(
                 Severity::Info,
                 "Výchozí velikost buffer poolu",
@@ -893,7 +893,7 @@ pub fn evaluate_health(f: &HealthFacts) -> Vec<Finding> {
         }
     }
     if let (Some(all), Some(disk)) = (f.tmp_tables, f.tmp_disk_tables) {
-        if all >= 1000 && disk * 4 >= all {
+        if all >= 1000 && disk >= all.div_ceil(4) {
             add(
                 Severity::Info,
                 "Dočasné tabulky na disku",
@@ -973,76 +973,35 @@ pub fn evaluate_health(f: &HealthFacts) -> Vec<Finding> {
             Severity::Info,
             "Krátká doba běhu",
             format!(
-                "Server běží {} h; statistiky (buffer pool, spojení) ještě nemusí být reprezentativní.",
-                f.uptime / 3600
+                "Server běží {} h {} min; statistiky (buffer pool, spojení) ještě nemusí být reprezentativní.",
+                f.uptime / 3600, f.uptime / 60 % 60
             ),
             "Kontrolu zopakujte po delším provozu.",
         );
     }
-    for channel in &f.replicas {
-        if !channel.healthy() {
-            let error = [&channel.last_io_error, &channel.last_sql_error]
-                .into_iter()
-                .filter(|e| !e.is_empty())
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" | ");
-            add(
-                Severity::Critical,
-                "Replikace neběží",
-                format!(
-                    "Spojení {} z {}: IO {}, SQL {}{}",
-                    channel.label(),
-                    channel.master,
-                    channel.io_running,
-                    channel.sql_running,
-                    if error.is_empty() { String::new() } else { format!(" • {error}") }
-                ),
-                "Obrazovka Replikace: opravte příčinu chyby a replikaci spusťte; při chybě SQL zvažte přeskočení transakce jen po pečlivé kontrole.",
-            );
-        } else if channel.seconds_behind.is_some_and(|s| s > 300) {
-            add(
-                Severity::Warning,
-                "Replika se zpožďuje",
-                format!(
-                    "Spojení {} je {} s za primárním serverem.",
-                    channel.label(),
-                    channel.seconds_behind.unwrap_or(0)
-                ),
-                "Zkontrolujte zatížení repliky (disk, dlouhé dotazy) a velké transakce na primárním serveru.",
-            );
-        }
+    let mut replication = Triage::default();
+    replication.replication(&f.replicas, f.galera.as_ref());
+    for incident in replication.findings {
+        add(
+            incident.severity,
+            &incident.title,
+            incident.evidence,
+            &incident.next_step,
+        );
     }
-    if let Some(galera) = &f.galera {
-        if galera.cluster_status != "Primary" {
-            add(
-                Severity::Critical,
-                "Uzel Galery není v primární komponentě",
-                format!("wsrep_cluster_status = {}; uzel nepřijímá zápisy.", galera.cluster_status),
-                "Zkontrolujte síť mezi uzly a stav ostatních uzlů; při úplném výpadku je nutný bootstrap nejnovějšího uzlu.",
-            );
-        } else if galera.local_state != "Synced" {
-            add(
-                Severity::Warning,
-                "Uzel Galery není synchronizovaný",
-                format!("Stav uzlu: {}.", galera.local_state),
-                "Počkejte na dokončení synchronizace (IST/SST); pokud trvá dlouho, zkontrolujte log.",
-            );
-        }
-        if galera.flow_control_paused > 0.1 {
-            add(
-                Severity::Warning,
-                "Galera brzdí zápisy (flow control)",
-                format!("Cluster byl {:.0} % času pozastaven řízením toku.", galera.flow_control_paused * 100.0),
-                "Nejpomalejší uzel nestíhá aplikovat změny; zkontrolujte jeho disk a wsrep_slave_threads.",
-            );
-        }
+    if !replication.gaps.is_empty() {
+        add(
+            Severity::Info,
+            "Neúplná kontrola replikace",
+            replication.gaps.join(" "),
+            "Ověřte přístup k údajům a stav na obrazovce Replikace.",
+        );
     }
     if !skipped.is_empty() {
         add(
             Severity::Info,
             "Některé kontroly nešlo provést",
-            format!("Chybí oprávnění: {}", skipped.join(", ")),
+            format!("Nedostupná data: {}", skipped.join(", ")),
             "Pro úplnou kontrolu se připojte účtem s právem čtení mysql.* a PROCESS.",
         );
     }

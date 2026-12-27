@@ -67,7 +67,16 @@ fn themes_preserve_drafts_selection_and_render_at_both_sizes() {
     assert_eq!(app.selected_db.as_deref(), Some("commerce"));
 }
 fn frame(ctx: &egui::Context, app: &mut Harbor) -> egui::FullOutput {
-    ctx.run(egui::RawInput::default(), |ctx| app.render(ctx))
+    ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1440., 960.),
+            )),
+            ..Default::default()
+        },
+        |ctx| app.render(ctx),
+    )
 }
 fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
     fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
@@ -80,6 +89,22 @@ fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
     let mut out = Vec::new();
     shapes.iter().for_each(|s| walk(&s.shape, &mut out));
     out
+}
+fn fully_visible(shapes: &[egui::epaint::ClippedShape], needle: &str) -> bool {
+    fn walk(shape: &egui::Shape, clip: egui::Rect, needle: &str) -> bool {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == needle => {
+                let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                clip.intersect(rect).width() + 0.5 >= rect.width()
+                    && clip.intersect(rect).height() + 0.5 >= rect.height()
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().any(|shape| walk(shape, clip, needle)),
+            _ => false,
+        }
+    }
+    shapes
+        .iter()
+        .any(|shape| walk(&shape.shape, shape.clip_rect, needle))
 }
 #[test]
 fn server_text_with_control_or_bidi_characters_is_neutralized() {
@@ -269,6 +294,46 @@ fn profiles_are_saved_and_deleted_by_id_with_confirmation() {
     assert_eq!(app.settings.profiles[0].name, "B");
     assert!(app.profile.id.is_empty());
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn connection_test_result_belongs_to_the_latest_form_request() {
+    let socket = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.test-data/dev-db/mariadb.sock");
+    if !socket.exists() {
+        return;
+    }
+    let ctx = egui::Context::default();
+    let mut app = Harbor::new(&ctx, false);
+    app.store = None;
+    let user = std::env::var("USER").unwrap_or_else(|_| "ubuntu".into());
+    app.profile = Profile {
+        name: "A".into(),
+        user: user.clone(),
+        transport: Transport::Unix {
+            path: socket.display().to_string(),
+        },
+        ..Default::default()
+    };
+    app.workspace.show_test = app.session.request(Operation::TestConnection {
+        profile: app.profile.clone(),
+        password: Secret::default(),
+    });
+    app.profile.name = "B".into();
+    app.profile.user = "harbor_missing_user".into();
+    app.session.test_result = None;
+    app.workspace.show_test = app.session.request(Operation::TestConnection {
+        profile: app.profile.clone(),
+        password: Secret::default(),
+    });
+    let start = std::time::Instant::now();
+    while app.session.test_result.is_none() && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+        frame(&ctx, &mut app);
+    }
+    let result = app.session.test_result.clone().unwrap_or_default();
+    assert!(result.contains("selhal"), "{result}");
+    assert!(!result.contains("uspěl"), "{result}");
 }
 fn settle(ctx: &egui::Context, app: &mut Harbor) {
     let start = std::time::Instant::now();
@@ -573,6 +638,41 @@ fn service_page_loads_from_the_host_and_guards_actions() {
     assert!(entries.iter().any(|(n, _)| n == "innodb_buffer_pool_size"));
 }
 #[test]
+fn only_verified_service_start_survives_a_stale_sql_snapshot() {
+    let (ctx, mut app) = demo();
+    assert!(app.session.snapshot.as_ref().unwrap().demo);
+    app.page = SERVICE;
+    assert!(app
+        .session
+        .host_request(HostRequest::Control(ServiceAction::Stop)));
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while app.session.host_busy() || app.session.host_logs.is_none() || app.session.worker.busy {
+        assert!(std::time::Instant::now() < deadline);
+        frame(&ctx, &mut app);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The host is a fixture in memory. Simulate losing SQL after the stop.
+    app.session.stale = true;
+    assert!(!app.can_write());
+    assert!(app.can_start_service());
+    let output = frame(&ctx, &mut app);
+    click_at(
+        &ctx,
+        &mut app,
+        text_position(&output.shapes, "Spustit").unwrap(),
+    );
+    assert!(matches!(app.ask, Some(Ask::Service(ServiceAction::Start))));
+    frame(&ctx, &mut app);
+    let modal = texts(&frame(&ctx, &mut app).shapes).join("\n");
+    assert!(modal.contains("Spustit MariaDB?") && !modal.contains("Akce není dostupná"));
+    app.session.profile.as_mut().unwrap().read_only = true;
+    assert!(!app.can_start_service());
+    assert!(texts(&frame(&ctx, &mut app).shapes)
+        .join("\n")
+        .contains("Akce není dostupná"));
+}
+
+#[test]
 fn diagnostics_pages_and_console_render_in_demo() {
     let (ctx, mut app) = demo();
     for page in [PERFORMANCE, REPLICATION] {
@@ -609,6 +709,9 @@ fn diagnostics_pages_and_console_render_in_demo() {
     }
     let all = texts(&frame(&ctx, &mut app).shapes).join("\n");
     assert!(all.contains("Zákazník 1 (demo)"), "{all}");
+    app.filters[CONSOLE] = "Zákazník 1".into();
+    let filtered = texts(&frame(&ctx, &mut app).shapes).join("\n");
+    assert!(filtered.contains("Řádky: 1 z 5") && !filtered.contains("Zákazník 2 (demo)"));
     // CSV export goes to a private file.
     let path = std::env::temp_dir().join(format!("harbor-console-{}.csv", std::process::id()));
     let _ = std::fs::remove_file(&path);
@@ -669,4 +772,617 @@ fn comparison_page_shows_differences_side_by_side() {
     app.settings.profiles.clear();
     let all = texts(&frame(&ctx, &mut app).shapes).join("\n");
     assert!(all.contains("uložte"));
+}
+
+fn keyboard(ctx: &egui::Context, app: &mut Harbor, key: egui::Key, modifiers: egui::Modifiers) {
+    for pressed in [true, false] {
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers,
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    modifiers,
+                    pressed,
+                    repeat: false,
+                }],
+                ..Default::default()
+            },
+            |ctx| app.render(ctx),
+        );
+    }
+}
+
+#[test]
+fn palette_navigates_loaded_objects_and_respects_confirmation() {
+    let (ctx, mut app) = demo();
+    app.filters[DATABASES] = "no matches".into();
+    keyboard(&ctx, &mut app, egui::Key::K, egui::Modifiers::COMMAND);
+    let _ = ctx.run(
+        egui::RawInput {
+            events: vec![egui::Event::Text("commerce".into())],
+            ..Default::default()
+        },
+        |ctx| app.render(ctx),
+    );
+    keyboard(&ctx, &mut app, egui::Key::Enter, egui::Modifiers::NONE);
+    settle(&ctx, &mut app);
+    assert_eq!(app.page, DATABASES);
+    assert_eq!(app.session.database.as_ref().unwrap().name, "commerce");
+    assert!(app.filters[DATABASES].is_empty());
+    app.confirm(Change::DropDatabase {
+        name: "commerce".into(),
+    });
+    keyboard(&ctx, &mut app, egui::Key::F3, egui::Modifiers::NONE);
+    assert_eq!(app.page, DATABASES);
+    keyboard(&ctx, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(app.confirmation.is_none());
+    keyboard(&ctx, &mut app, egui::Key::F3, egui::Modifiers::NONE);
+    assert_eq!(app.page, CONNECTION);
+}
+
+#[test]
+fn filter_and_arrow_selection_do_not_follow_a_hidden_row() {
+    let (ctx, mut app) = demo();
+    app.page = PROCESSES;
+    keyboard(&ctx, &mut app, egui::Key::F, egui::Modifiers::COMMAND);
+    let _ = ctx.run(
+        egui::RawInput {
+            events: vec![egui::Event::Text("#1842".into())],
+            ..Default::default()
+        },
+        |ctx| app.render(ctx),
+    );
+    assert_eq!(app.filters[PROCESSES], "#1842");
+    keyboard(&ctx, &mut app, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    assert_eq!(app.selected_process.as_ref().map(|x| x.id), Some(1842));
+    app.filters[PROCESSES] = "#1900".into();
+    assert!(!texts(&frame(&ctx, &mut app).shapes)
+        .join("")
+        .contains("Ukončit spojení"));
+    keyboard(&ctx, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(app.filters[PROCESSES].is_empty());
+}
+
+#[test]
+fn incident_opens_thread_but_never_retargets_pending_kill() {
+    let (_ctx, mut app) = demo();
+    let report = app.session.triage();
+    let lock = report
+        .findings
+        .iter()
+        .find(|i| i.target == IncidentTarget::Locks && i.thread.is_some())
+        .unwrap();
+    app.long_only = true;
+    app.filters[PROCESSES] = "xxx".into();
+    app.drill_down(lock);
+    assert_eq!(app.page, PROCESSES);
+    assert!(app.locks_view && !app.long_only && app.filters[PROCESSES].is_empty());
+    assert_eq!(app.selected_trx, lock.thread);
+    let mut snapshot = (**app.session.snapshot.as_ref().unwrap()).clone();
+    let target = snapshot
+        .processes
+        .iter_mut()
+        .find(|x| x.running_query())
+        .unwrap();
+    app.open_thread(Some(target.id), false);
+    let change = Change::KillQuery {
+        target: target.clone(),
+    };
+    assert!(app.current_target(&change));
+    target.query_id += 1;
+    let next = target.clone();
+    snapshot.processes.reverse();
+    app.session.snapshot = Some(snapshot.clone().into());
+    app.sync_server_scope();
+    assert_eq!(app.selected_process, Some(next.clone()));
+    assert!(!app.current_target(&change));
+    snapshot.processes.retain(|p| p.id != next.id);
+    app.session.snapshot = Some(snapshot.into());
+    app.sync_server_scope();
+    assert!(app.selected_process.is_none());
+}
+
+#[test]
+fn stale_or_read_only_server_cannot_confirm_changes() {
+    let (ctx, mut app) = demo();
+    app.session.stale = true;
+    assert!(!app.can_write());
+    assert!(texts(&frame(&ctx, &mut app).shapes)
+        .join("")
+        .contains("Data nejsou aktuální"));
+    app.session.stale = false;
+    app.session.profile.as_mut().unwrap().read_only = true;
+    assert!(!app.can_write());
+    app.open_sql("commerce".into(), "DELETE FROM orders".into());
+    keyboard(&ctx, &mut app, egui::Key::Enter, egui::Modifiers::COMMAND);
+    assert!(app.ask.is_none() && app.session.console.is_none());
+    app.session.profile.as_mut().unwrap().read_only = false;
+    keyboard(&ctx, &mut app, egui::Key::Enter, egui::Modifiers::COMMAND);
+    assert!(matches!(app.ask, Some(Ask::ConsoleWrite(..))));
+    app.session.disconnect();
+    frame(&ctx, &mut app);
+    assert!(app.ask.is_none() && app.console_db.is_empty() && app.console_sql == "SELECT ");
+}
+
+#[test]
+fn demo_only_blocker_release_requires_confirmation() {
+    let (ctx, mut app) = demo();
+    let incident = app
+        .session
+        .triage()
+        .findings
+        .into_iter()
+        .find(|i| i.thread == Some(1842) && i.target == IncidentTarget::Locks)
+        .unwrap();
+    app.drill_down(&incident);
+    settle(&ctx, &mut app);
+    assert!(app.session.snapshot.as_ref().unwrap().demo);
+    assert_eq!(
+        app.session.locks.as_ref().unwrap().root_blockers,
+        vec![1842]
+    );
+    let output = frame(&ctx, &mut app);
+    let kill = text_position(&output.shapes, "Ukončit spojení…").expect("blocker action");
+    click_at(&ctx, &mut app, kill);
+    assert!(matches!(&app.confirmation,Some(Change::KillConnection{target}) if target.id==1842));
+    assert_eq!(app.session.triage().blocked, 1);
+    keyboard(&ctx, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
+    assert_eq!(app.session.triage().blocked, 1);
+    assert!(app.confirmation.is_none());
+    frame(&ctx, &mut app);
+    let output = frame(&ctx, &mut app);
+    click_at(
+        &ctx,
+        &mut app,
+        text_position(&output.shapes, "Ukončit spojení…").unwrap(),
+    );
+    frame(&ctx, &mut app);
+    let output = frame(&ctx, &mut app);
+    let confirm = text_position(&output.shapes, "Provést změnu").unwrap();
+    click_at(&ctx, &mut app, confirm);
+    settle(&ctx, &mut app);
+    assert!(app.confirmation.is_none());
+    assert_eq!(app.session.triage().blocked, 0);
+    assert!(app.session.locks.as_ref().unwrap().root_blockers.is_empty());
+    assert!(app.message.contains("Spojení #1842 bylo ukončeno"));
+    assert!(app.selected_trx.is_none());
+}
+
+#[test]
+fn incident_pager_opens_each_finding_in_a_compact_window() {
+    let (ctx, mut app) = demo();
+    let findings = app.session.triage().findings;
+    assert!(findings.len() > 1);
+    for (index, incident) in findings.iter().enumerate() {
+        app.workspace.incident_index = index;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1024., 720.),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.render(ctx),
+        );
+        let pos = text_position(&output.shapes, &incident.title).expect("incident title");
+        assert!(pos.x < 1024. && pos.y < 680.);
+        assert!(texts(&output.shapes).contains(&safe_text(&incident.next_step)));
+    }
+}
+
+#[test]
+fn incident_reloads_details_and_routes_default_replica_by_raw_key() {
+    let (ctx, mut app) = demo();
+    let mut incident = app.session.triage().findings.remove(0);
+    incident.thread = None;
+    incident.channel = Some(String::new());
+    for (target, page) in [
+        (IncidentTarget::Health, HEALTH),
+        (IncidentTarget::Performance, PERFORMANCE),
+        (IncidentTarget::Replication, REPLICATION),
+    ] {
+        app.filters[page] = "hidden".into();
+        incident.target = target;
+        app.page = page;
+        settle(&ctx, &mut app);
+        app.drill_down(&incident);
+        assert!(app.filters[page].is_empty());
+        assert!(app.session.worker.busy);
+        assert_eq!(app.workspace.drilling, Some(page));
+        match target {
+            IncidentTarget::Health => assert!(app.session.health.is_none()),
+            IncidentTarget::Performance => assert!(app.session.performance.is_none()),
+            IncidentTarget::Replication => assert!(app.session.replication.is_none()),
+            _ => unreachable!(),
+        }
+        settle(&ctx, &mut app);
+        assert_eq!(app.workspace.drilling, None);
+    }
+    assert_eq!(app.incident_channel.as_deref(), Some(""));
+    let replica = app.session.replication.as_mut().unwrap();
+    replica.channels.clear();
+    replica.notes = vec!["Stav replik nelze číst (REPLICA / SLAVE MONITOR): denied".into()];
+    let text = texts(&frame(&ctx, &mut app).shapes).join("\n");
+    assert!(text.contains("Kanál: výchozí") && text.contains("Stav kanálů nelze potvrdit"));
+    assert!(!text.contains("Server není replikou"));
+    incident.channel = None;
+    app.drill_down(&incident);
+    assert_eq!(app.incident_channel, None);
+}
+
+#[test]
+fn explain_uses_the_selected_schema_even_for_identical_digests() {
+    let (ctx, mut app) = demo();
+    app.page = PERFORMANCE;
+    let stat = |schema: &str, value: u8| StatementStat {
+        schema: schema.into(),
+        query: "SELECT ?".into(),
+        sample: Some(format!("SELECT {value}")),
+        ..Default::default()
+    };
+    app.session.performance = Some(Performance {
+        source: Some(StatsSource::SlowLogTable),
+        statements: vec![stat("first_db", 1), stat("second_db", 2)],
+        ..Default::default()
+    });
+    frame(&ctx, &mut app);
+    let output = frame(&ctx, &mut app);
+    click_at(
+        &ctx,
+        &mut app,
+        text_position(&output.shapes, "second_db").unwrap(),
+    );
+    frame(&ctx, &mut app);
+    let output = frame(&ctx, &mut app);
+    click_at(
+        &ctx,
+        &mut app,
+        text_position(&output.shapes, "EXPLAIN vzorku v konzoli").unwrap(),
+    );
+    assert_eq!(app.page, CONSOLE);
+    assert_eq!(app.console_db, "second_db");
+    assert_eq!(app.console_sql, "EXPLAIN SELECT 2");
+}
+
+#[test]
+fn timer_rechecks_saved_connection_on_disk() {
+    let (_, mut app) = demo();
+    let directory = std::env::temp_dir().join(format!("harbor-timer-{}", new_profile_id()));
+    let store = ConfigStore::at(directory.clone());
+    app.store = Some(store.clone());
+    let profile = app.session.profile.as_mut().unwrap();
+    profile.id = new_profile_id();
+    profile.user = "source".into();
+    app.settings = store.update(|s| s.profiles.push(profile.clone())).unwrap();
+    std::sync::Arc::make_mut(app.session.snapshot.as_mut().unwrap()).demo = false;
+    assert!(app.schedule_form().is_ok());
+    store
+        .update(|s| s.profiles[0].user = "other".into())
+        .unwrap();
+    let error = app.schedule_form().unwrap_err();
+    assert!(error.contains("source") && error.contains("other"));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn restore_invalidation_locks_writes_until_new_snapshot() {
+    let (ctx, mut app) = demo();
+    app.open_database("commerce".into());
+    settle(&ctx, &mut app);
+    assert!(app.session.database.is_some());
+    app.session.stale = true;
+    app.session.request(Operation::Refresh);
+    app.invalidate_after_restore();
+    assert!(app.selected_db.is_none() && !app.can_write());
+    settle(&ctx, &mut app);
+    assert!(app.can_write());
+    app.session.stale = true;
+    app.open_sql("commerce".into(), "DELETE FROM orders".into());
+    keyboard(&ctx, &mut app, egui::Key::Enter, egui::Modifiers::COMMAND);
+    assert!(app.ask.is_none() && app.session.console.is_none());
+}
+
+fn close_blocked(ctx: &egui::Context, app: &mut Harbor, native: bool) -> bool {
+    let mut input = egui::RawInput::default();
+    if native {
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(egui::ViewportEvent::Close);
+    } else {
+        input.modifiers = egui::Modifiers::COMMAND;
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Q,
+            physical_key: None,
+            modifiers: input.modifiers,
+            pressed: true,
+            repeat: false,
+        });
+    }
+    let output = ctx.run(input, |ctx| app.protect_close(ctx));
+    output.viewport_output[&egui::ViewportId::ROOT]
+        .commands
+        .iter()
+        .any(|v| matches!(v, egui::ViewportCommand::CancelClose))
+}
+
+#[test]
+fn accepted_job_blocks_native_close_and_quit_before_worker_reply() {
+    let (ctx, mut app) = demo();
+    assert!(!close_blocked(&ctx, &mut app, true));
+    let spec = JobSpec::Preflight(RestoreRequest {
+        path: "unused.zip".into(),
+        encryption: None,
+        database: "source".into(),
+        target: "new_db".into(),
+        replace: false,
+    });
+    assert!(app.start_server_job(spec));
+    assert!(app.session.jobs.is_empty());
+    assert!(close_blocked(&ctx, &mut app, true));
+    assert!(close_blocked(&ctx, &mut app, false));
+    assert!(app.message.contains("zůstane otevřený"));
+    settle(&ctx, &mut app);
+    assert!(!close_blocked(&ctx, &mut app, true));
+}
+
+#[test]
+fn accepted_restore_blocks_writes_and_close_even_before_a_job_exists() {
+    let (ctx, mut app) = demo();
+    assert!(app.session.snapshot.as_ref().unwrap().demo);
+    // DEMO rejects the request in the worker, but handoff still needs guarding.
+    assert!(app.start_server_job(JobSpec::Restore(RestoreRequest {
+        path: "unused.zip".into(),
+        encryption: None,
+        database: "source".into(),
+        target: "new_db".into(),
+        replace: false,
+    })));
+    assert!(app.session.jobs.is_empty());
+    assert!(app.switch_blocked() && app.restoring() && !app.can_write());
+    assert!(close_blocked(&ctx, &mut app, true));
+    assert!(close_blocked(&ctx, &mut app, false));
+    settle(&ctx, &mut app);
+    assert!(!app.restoring());
+    assert!(app.session.error.is_some());
+}
+
+#[test]
+fn first_launch_offers_a_safe_demo_with_no_profiles() {
+    let ctx = egui::Context::default();
+    let mut app = Harbor::new(&ctx, false);
+    app.store = None;
+    app.settings = Settings::default();
+    app.load_profile(Profile::default());
+    frame(&ctx, &mut app);
+    let output = frame(&ctx, &mut app);
+    assert!(text_position(&output.shapes, "První připojení").is_some());
+    click_at(
+        &ctx,
+        &mut app,
+        text_position(&output.shapes, "Otevřít DEMO").unwrap(),
+    );
+    settle(&ctx, &mut app);
+    assert_eq!(app.page, OVERVIEW);
+    assert!(app.session.snapshot.as_ref().unwrap().demo);
+}
+
+/// Opt in against scripts/dev-db.sh. No simulated fallback and no changes to MariaDB.
+#[test]
+#[ignore = "HARBOR_DESKTOP_TEST_SOCKET must point to the isolated development socket"]
+fn read_only_mariadb_overview_sql_and_preflight() {
+    let ctx = egui::Context::default();
+    let mut app = Harbor::new(&ctx, false);
+    app.store = None;
+    app.settings = Settings::default();
+    app.load_profile(Profile {
+        name: "Harbor Demo".into(),
+        user: "harbor_dev".into(),
+        transport: Transport::Unix {
+            path: std::env::var("HARBOR_DESKTOP_TEST_SOCKET").unwrap(),
+        },
+        read_only: true,
+        ..Default::default()
+    });
+    keyboard(&ctx, &mut app, egui::Key::Enter, egui::Modifiers::COMMAND);
+    settle(&ctx, &mut app);
+    assert_eq!(app.page, OVERVIEW);
+    let snapshot = app
+        .session
+        .snapshot
+        .clone()
+        .expect("development server connected");
+    assert!(!snapshot.demo && app.session.read_only());
+    assert!(snapshot.databases.iter().any(|d| d.name == "harbor_demo"));
+    app.open_database("harbor_demo".into());
+    settle(&ctx, &mut app);
+    assert!(app
+        .session
+        .tables()
+        .iter()
+        .any(|table| table.name == "orders"));
+    let listed = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1425., 950.),
+            )),
+            ..Default::default()
+        },
+        |ctx| app.render(ctx),
+    );
+    let collation = snapshot
+        .databases
+        .iter()
+        .find(|database| database.name == "harbor_demo")
+        .map(|database| database.collation.as_str())
+        .unwrap();
+    assert!(
+        fully_visible(&listed.shapes, collation),
+        "collation {collation} is clipped"
+    );
+    app.open_sql("harbor_demo".into(), "SELECT COUNT(*) FROM orders".into());
+    keyboard(&ctx, &mut app, egui::Key::Enter, egui::Modifiers::COMMAND);
+    settle(&ctx, &mut app);
+    let start = std::time::Instant::now();
+    while app.session.console.as_ref().is_some_and(|c| c.running())
+        && start.elapsed() < Duration::from_secs(5)
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let result = app
+        .session
+        .console
+        .as_ref()
+        .unwrap()
+        .result()
+        .unwrap()
+        .unwrap();
+    assert!(result.rows[0][0].as_ref().unwrap().parse::<u64>().unwrap() >= 120);
+    let dir = std::env::temp_dir().join(format!("harbor-readonly-{}", new_profile_id()));
+    std::fs::create_dir(&dir).unwrap();
+    app.backup_selection.insert("harbor_demo".into());
+    app.settings.backup_dir = dir.display().to_string();
+    app.backup_dir_text = app.settings.backup_dir.clone();
+    app.page = BACKUPS;
+    assert!(app.session.start_job(app.backup_request().ok().unwrap()));
+    let finish = |app: &mut Harbor| {
+        settle(&ctx, app);
+        let start = std::time::Instant::now();
+        while app.session.jobs_running() && start.elapsed() < Duration::from_secs(15) {
+            std::thread::sleep(Duration::from_millis(20));
+            frame(&ctx, app);
+        }
+        let job = app.session.jobs.last().unwrap();
+        assert!(!job.restore);
+        job.progress().result.unwrap().unwrap();
+    };
+    finish(&mut app);
+    app.reload_backups();
+    app.selected_backup = Some(app.backups[0].path.clone());
+    let backup_name = app.backups[0].name();
+    app.page = BACKUPS;
+    for size in [[1425., 950.], [1024., 720.]] {
+        let backups = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::from(size),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.render(ctx),
+        );
+        assert!(
+            fully_visible(&backups.shapes, &backup_name),
+            "backup name {backup_name} is clipped at {size:?}"
+        );
+    }
+    app.restore_open = true;
+    app.restore_db = "harbor_demo".into();
+    app.restore_target = "harbor_preflight_only".into();
+    frame(&ctx, &mut app);
+    frame(&ctx, &mut app);
+    let output = frame(&ctx, &mut app);
+    let pos = text_position(&output.shapes, "Zkontrolovat bez zápisu").unwrap();
+    click_at(&ctx, &mut app, pos);
+    finish(&mut app);
+    assert_eq!(app.session.jobs.len(), 2);
+    assert!(app.session.jobs[1].title.contains("Kontrola obnovy"));
+    assert!(app.ask.is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn render_at(ctx: &egui::Context, app: &mut Harbor, size: [f32; 2]) -> egui::FullOutput {
+    ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::from(size),
+            )),
+            ..Default::default()
+        },
+        |ctx| app.render(ctx),
+    )
+}
+
+#[test]
+fn overview_incident_card_stays_fully_visible() {
+    let (ctx, mut app) = demo();
+    let findings = app.session.triage().findings;
+    assert!(findings.len() >= 3);
+    for banner in [false, true] {
+        if banner {
+            app.message = "Spojení #1842 bylo ukončeno. V novém snímku už není aktivní.".into();
+        }
+        for (index, incident) in findings.iter().enumerate() {
+            app.workspace.incident_index = index;
+            for size in [[1440., 960.], [1024., 720.]] {
+                let output = render_at(&ctx, &mut app, size);
+                let drill = format!(
+                    "{}{} →",
+                    incident.target.label(),
+                    incident
+                        .thread
+                        .map(|id| format!(" #{id}"))
+                        .unwrap_or_default()
+                );
+                for needle in [
+                    incident.title.as_str(),
+                    incident.evidence.as_str(),
+                    incident.next_step.as_str(),
+                    drill.as_str(),
+                ] {
+                    assert!(
+                        fully_visible(&output.shapes, needle),
+                        "{needle} clipped at {size:?} incident {index} banner={banner}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_column_grid_shows_key_and_extra() {
+    let (ctx, mut app) = demo();
+    app.page = DATABASES;
+    assert!(app.session.request(Operation::Tables("commerce".into())));
+    app.selected_db = Some("commerce".into());
+    settle(&ctx, &mut app);
+    assert!(app.session.request(Operation::Table {
+        database: "commerce".into(),
+        table: "orders (demo)".into(),
+    }));
+    app.selected_table = Some("orders (demo)".into());
+    settle(&ctx, &mut app);
+    for size in [[1440., 960.], [1024., 720.]] {
+        let output = render_at(&ctx, &mut app, size);
+        for header in ["SLOUPEC", "TYP", "NULL", "VÝCHOZÍ", "KLÍČ", "EXTRA"] {
+            assert!(
+                fully_visible(&output.shapes, header),
+                "{header} clipped at {size:?}"
+            );
+        }
+        assert!(
+            fully_visible(&output.shapes, "auto_increment"),
+            "EXTRA value clipped at {size:?}"
+        );
+        assert!(
+            fully_visible(&output.shapes, "PRI"),
+            "KLÍČ value clipped at {size:?}"
+        );
+    }
+    app.selected_table = None;
+    for size in [[1440., 960.], [1024., 720.]] {
+        let output = render_at(&ctx, &mut app, size);
+        assert!(
+            fully_visible(&output.shapes, "utf8mb4_unicode_ci"),
+            "collation clipped at {size:?}"
+        );
+    }
 }

@@ -6,6 +6,23 @@ use std::{
     io::Write,
     path::PathBuf,
 };
+
+impl Profile {
+    /// A draft with the same id can still point at a different server. Unknown
+    /// fields from other clients are preserved on save, not connection inputs.
+    pub fn matches_saved_connection(&self, saved: &Profile) -> bool {
+        !self.id.is_empty()
+            && self.id == saved.id
+            && self.name == saved.name
+            && self.transport == saved.transport
+            && self.user == saved.user
+            && self.tls == saved.tls
+            && self.ca == saved.ca
+            && self.read_only == saved.read_only
+            && self.remember_password == saved.remember_password
+            && self.host == saved.host
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -208,4 +225,40 @@ impl ConfigStore {
 }
 fn config_io(_: std::io::Error) -> Error {
     Error::Config("Nelze bezpečně uložit konfiguraci.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{TlsMode, Transport};
+
+    #[test]
+    fn saved_connection_requires_identity_endpoint_and_safety_settings() {
+        let mut saved = Profile::default();
+        assert!(!saved.matches_saved_connection(&saved));
+        saved.id = "saved".into();
+        let mut form = saved.clone();
+        saved.extra.insert("future".into(), true.into());
+        assert!(form.matches_saved_connection(&saved));
+        let changes: [fn(&mut Profile); 9] = [
+            |p| p.id.push('2'),
+            |p| p.name.push('2'),
+            |p| {
+                p.transport = Transport::Unix {
+                    path: "/changed".into(),
+                }
+            },
+            |p| p.user.push('2'),
+            |p| p.tls = TlsMode::InsecureTestOnly,
+            |p| p.ca = Some("changed.pem".into()),
+            |p| p.read_only = true,
+            |p| p.remember_password = true,
+            |p| p.host.service.push('2'),
+        ];
+        for change in changes {
+            form.clone_from(&saved);
+            change(&mut form);
+            assert!(!form.matches_saved_connection(&saved));
+        }
+    }
 }

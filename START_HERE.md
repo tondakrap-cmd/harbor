@@ -1,3 +1,33 @@
+# Začínáme s Harborem
+
+Tento repozitář obsahuje nevydané změny po 0.6.1, oba klienty i sdílené jádro.
+Není nutné kopírovat návrhy ani zadávat původní vývojový požadavek. Z kořene
+projektu lze s Rustem 1.88.0 v interaktivním terminálu vyzkoušet simulaci bez serveru:
+
+```bash
+cargo run --locked -p harbor-tui -- --demo
+```
+
+`F10` otevře nabídku, `Ctrl+C` program ukončí. Pro desktop v grafické relaci
+použijte `cargo run --locked -p harbor-desktop -- --demo`.
+
+- [Instalace závislostí, spuštění a připojení](README.md)
+- [Harbor ve službě: cvičný incident v simulaci, práce s živým serverem a bezpečná obnova](docs/OPERATIONS.md)
+- [Skutečná vývojová MariaDB s profilem Harbor Demo](README.md#vývojová-mariadb-bez-tcp) – spouští se **bez** `--demo`
+- [Ovládání TUI](docs/TUI.md) · [Architektura](docs/ARCHITECTURE.md) · [Ověření a balení](docs/VALIDATION.md)
+- [Změny verzí](CHANGELOG.md) · [Grafické návrhy](design/README.md)
+
+## Archiv: předání podkladů před implementací
+
+[Zadání](PROJECT_BRIEF.md), [úvodní prompt](START_PROMPT.txt) a
+[manifest](TRANSFER_MANIFEST.json) patří k původnímu balíčku návrhů.
+`implementation_included: false` se vztahuje k tomuto balíčku. Původní seznam
+50 souborů, velikosti a kontrolní součty neslouží k ověření dnešního checkoutu.
+Níže jsou zachované původní pokyny, nikoli postup spuštění dnešní aplikace.
+
+<details>
+<summary>Zobrazit původní pokyny k předání</summary>
+
 # Harbor nový projekt
 
 Zkopírujte **celý obsah této složky** do prázdné pracovní složky nového projektu,
@@ -73,3 +103,5 @@ s dalšími verzemi a ARM64 lze přidat po ověření základních balíčků. J
 o výchozí rozsah projektu, nikoli o tvrzení, že jiné verze nelze podporovat.
 Testovací databáze jsou MariaDB 10.11 a 11.4. Pokud máte jiné konkrétní cíle,
 upravte tyto předpoklady před zahájením balení aplikace.
+
+</details>

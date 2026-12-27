@@ -1,47 +1,39 @@
 #!/usr/bin/env bash
-# Independent clean containers; installs, upgrades, runs TUI in PTY, removes, checks profiles.
+# Clean containers: install, exercise, reinstall the same version and remove.
 set -euo pipefail
-cd "$(dirname "$0")/.."
-targets=("$@")
-if [[ ${#targets[@]} == 0 ]]; then targets=(ubuntu almalinux); fi
-for distro in "${targets[@]}"; do
-  if [[ "$distro" != ubuntu && "$distro" != almalinux ]]; then echo 'Use ubuntu or almalinux.' >&2; exit 1; fi
-  if [[ "$distro" == ubuntu ]]; then image=docker.io/library/ubuntu:24.04; directory=dist/ubuntu-24.04; else image=docker.io/library/almalinux:9; directory=dist/almalinux-9.8; fi
-  test -d "$directory"
-  mkdir -p "$directory/smoke"
-  podman run --rm --name "harbor-smoke-$distro" \
-    -e http_proxy -e https_proxy -e no_proxy -e HTTP_PROXY -e HTTPS_PROXY -e NO_PROXY \
-    -v "$PWD/$directory:/packages:ro,z" -v "$PWD/scripts/test-pty.py:/test-pty.py:ro,z" \
-    "$image" bash -euc '
-      source /etc/os-release
-      export XDG_CONFIG_HOME=/tmp/harbor-user-config HARBOR_TUI_BINARY=/usr/bin/harbor-tui
+source "$(dirname "$0")/package-test.sh"
+run_package_test smoke/test.log '
       mkdir -p "$XDG_CONFIG_HOME/harbor"
       echo "profile-preservation-sentinel" > "$XDG_CONFIG_HOME/harbor/keep.txt"
       if [[ "$ID" == ubuntu ]]; then
         apt-get update
-        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 /packages/harbor-tui_*.deb
-        test ! -e /usr/bin/harbor
+        apt-get install -y --no-install-recommends python3 "$TUI"
         dpkg-query -W -f="\${Depends}\n" harbor-tui
       else
-        dnf install -y python3 /packages/harbor-tui-*.rpm
-        test ! -e /usr/bin/harbor
+        dnf install -y python3 "$TUI"
         rpm -q --requires harbor-tui
       fi
-      env -u DISPLAY -u WAYLAND_DISPLAY harbor-tui --version
-      python3 /test-pty.py
+      test ! -e /usr/bin/harbor
+      check_installed harbor-tui "$RELEASE"
+      test "$(env -u DISPLAY -u WAYLAND_DISPLAY harbor-tui --version)" = "harbor-tui $HARBOR_VERSION"
+      python3 /tests/test-pty.py
       if [[ "$ID" == ubuntu ]]; then
-        apt-get install -y --reinstall /packages/harbor-tui_*.deb
-        apt-get install -y /packages/harbor_*.deb
-        harbor --version
+        apt-get install -y --reinstall "$TUI"
+        apt-get install -y "$GUI"
         apt-get install -y --no-install-recommends xvfb libgl1-mesa-dri
-        apt-get install -y --reinstall /packages/harbor_*.deb
+        apt-get install -y --reinstall "$GUI"
       else
-        dnf reinstall -y /packages/harbor-tui-*.rpm
-        dnf install -y /packages/harbor-0*.rpm
-        harbor --version
+        dnf reinstall -y "$TUI"
+        dnf install -y "$GUI"
         dnf install -y xorg-x11-server-Xvfb mesa-dri-drivers
-        dnf reinstall -y /packages/harbor-0*.rpm
+        dnf reinstall -y "$GUI"
       fi
+      for package in harbor harbor-tui; do
+        check_installed "$package" "$RELEASE"
+        test "$("$package" --version)" = "$package $HARBOR_VERSION"
+      done
+      test -s /usr/share/applications/harbor.desktop
+      test -s /usr/share/icons/hicolor/scalable/apps/harbor.svg
       python3 -c "import ctypes; libraries = [\"libX11.so.6\", \"libXcursor.so.1\", \"libXrandr.so.2\", \"libXi.so.6\", \"libxkbcommon.so.0\", \"libxkbcommon-x11.so.0\", \"libwayland-client.so.0\", \"libEGL.so.1\", \"libGL.so.1\"]; [ctypes.CDLL(library) for library in libraries]; print(\"PASS GUI runtime libraries\")"
       # Exercise the installed GUI with Mesa software rendering. This is an Xvfb check,
       # not a replacement for desktop/VM, Wayland or HiDPI validation.
@@ -64,5 +56,4 @@ for distro in "${targets[@]}"; do
       test ! -e /usr/bin/harbor
       test ! -e /usr/bin/harbor-tui
       echo "PASS clean install, PTY, GUI startup in Xvfb, same-version reinstall and remove; cross-version upgrade not tested"
-    ' 2>&1 | tee "$directory/smoke/test.log"
-done
+' "$@"

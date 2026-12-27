@@ -1,29 +1,105 @@
 # Harbor
 
 Správce MariaDB v Rustu: desktop `harbor` (egui/eframe) a samostatný terminálový
-`harbor-tui` (Ratatui/Crossterm). Oba klienti používají `harbor-core`; SQL je pouze
-v jádře. Stav vývoje a skutečné výsledky kontrol uvádí [docs/VALIDATION.md](docs/VALIDATION.md).
+`harbor-tui` (Ratatui/Crossterm). Oba mají 14 obrazovek nad společným jádrem.
+Pro první vyzkoušení bez serveru spusťte `harbor --demo` nebo `harbor-tui --demo`.
+
+**Pracovní verze po 0.6.1, zatím nevydaná.** Číslo sestavení v Cargo je stále
+`0.6.1`. Nové postupy níže platí pro tento zdrojový strom.
+
+[Harbor ve službě](docs/OPERATIONS.md): bezpečné připojení, hledání blokující
+transakce, záloha, kontrola cíle před obnovou a postup při havárii.
+
+V repozitáři: [ovládání TUI](docs/TUI.md) · [architektura](docs/ARCHITECTURE.md) ·
+[kontroly a balení](docs/VALIDATION.md) · [změny verzí](CHANGELOG.md).
+[Původní zadání](PROJECT_BRIEF.md) a [přenosový manifest](TRANSFER_MANIFEST.json)
+popisují historické předání návrhů, ne obsah aktuální verze.
 
 ## Spuštění ze zdrojů
 
-Rust 1.88.0, Linux x86_64. Připnuté závislosti jsou v Cargo.toml a Cargo.lock.
-Pro desktop jsou potřeba vývojové knihovny X11/Wayland, xkbcommon, EGL a OpenGL.
-Za běhu potřebuje také `libxkbcommon-x11-0` na Ubuntu, respektive
-`libxkbcommon-x11` na AlmaLinux; desktopové balíčky ji od revize 2 vyžadují automaticky.
-TUI vyžaduje pouze Rust/C linker a při běhu interaktivní UTF-8 terminál.
+Cíle balení: Ubuntu 24.04 LTS a AlmaLinux 9, x86_64. V kořeni repozitáře
+`rustup` vybere Rust 1.88.0 podle [rust-toolchain.toml](rust-toolchain.toml).
+Potřebujete také C překladač a linker. Na stroji bez grafiky stačí sestavit TUI:
 
 ```bash
-cargo build --locked --workspace
-cargo run --locked -p harbor-desktop -- --demo
 cargo run --locked -p harbor-tui -- --demo
 ```
 
-Bez `--demo` se klient automaticky nepřipojuje k žádnému serveru. V Připojení /
-Profilech zadejte **testovací** server. TCP standardně ověřuje TLS certifikát i
-identitu, volitelně s vlastní CA. Nešifrované TCP musí být výslovně zvolené jako
-testovací. Lokální Unix socket TLS nepoužívá. Hesla jsou pouze v paměti procesu.
-Volitelně lze heslo uloženého profilu zapamatovat v systémovém úložišti hesel (GNOME
-Keyring, KWallet přes Secret Service); nikdy se neukládá do souboru.
+Pro sestavení včetně desktopu připravte i knihovny X11/Wayland, xkbcommon, EGL a OpenGL.
+Na Ubuntu 24.04 například:
+
+```bash
+sudo apt install build-essential pkg-config libx11-dev libxcursor-dev libxrandr-dev \
+  libxi-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl1-mesa-dev libgl1-mesa-dev
+cargo build --locked --workspace
+cargo run --locked -p harbor-desktop -- --demo
+```
+
+Desktop vyžaduje grafickou relaci. Knihovnu `libxkbcommon-x11` načítá za běhu;
+závislosti uvádějí [DEB control](packaging/deb/harbor.control) a [RPM spec](packaging/rpm/harbor.spec).
+TUI vyžaduje interaktivní UTF-8 terminál, nikoli grafické prostředí.
+
+### Tři možnosti připojení
+
+1. **Vestavěná simulace `--demo`** pracuje se smyšlenými daty v paměti.
+   Nejde o skutečnou databázi: počty v přehledu nemusí odpovídat detailům, konzole
+   neprovádí zápisy a nelze vytvořit ani obnovit zálohu serveru. Demo simuluje
+   i některé změny, například vytvoření DB, práci s účty, ukončení spojení,
+   ovládání repliky a mazání binlogů. Po odpojení se změny simulace ztratí.
+2. **Lokální vývojová MariaDB** níže je skutečný server s ukázkovými daty.
+3. **Vlastní testovací server** nastavte v desktopu v *Připojení* nebo v TUI
+   přes `F3` → `n`. Zadejte název, uživatele a hostitele s portem
+   nebo absolutní cestu k Unix socketu. Uložení, test spojení a připojení jsou
+   samostatné akce. Bez `--demo` se interaktivní klient sám nepřipojí a chybu
+   skutečného spojení nikdy nenahradí simulací.
+
+TCP ve výchozím nastavení ověřuje TLS certifikát i identitu serveru
+(`VerifyIdentity`, volitelně vlastní CA v PEM). Nešifrované TCP vyžaduje
+výslovnou testovací volbu. Lokální Unix socket TLS nepoužívá.
+
+### Vývojová MariaDB bez TCP
+
+Na Ubuntu 24.04 použijte MariaDB 10.11. Po instalaci nástrojů spusťte
+[skript](scripts/dev-db.sh) z kořene repozitáře jako běžný uživatel
+(nikoli `root` ani `harbor_dev`). Skript používá také `flock` z `util-linux`.
+
+```bash
+sudo apt install mariadb-server-core mariadb-client-core tmux python3
+bash scripts/dev-db.sh start
+bash scripts/dev-db.sh status
+```
+
+`start` spustí vlastní `mariadbd` v tmux a zahrnuje opakovatelné naplnění
+[ukázkovými daty](scripts/dev-db.sql). Nemění systémovou službu. Server je dostupný
+jen přes soukromý socket `$PWD/.test-data/dev-db/mariadb.sock`, neposlouchá na TCP.
+Účet `harbor_dev` má **jen v této izolované instanci** prázdné heslo. Má plná
+práva k `harbor_demo` a smí číst sloupce `User`, `Host`, `plugin` z `mysql.user`.
+`status` ověří instanci a vypíše verzi a počty řádků; při zastaveném serveru
+skončí s nenulovým kódem.
+
+Skript vytvoří `.test-data/dev-db/config/harbor/settings.json`, pokud ještě
+neexistuje. Existující nastavení nepřepíše. Přednastavený adresář záloh v UI
+je `.test-data/dev-db/backups` (pro CLI zadejte `--dir`).
+Spusťte jeden z klientů s oddělenou konfigurací **bez `--demo`**:
+
+```bash
+XDG_CONFIG_HOME="$PWD/.test-data/dev-db/config" cargo run --locked -p harbor-tui
+XDG_CONFIG_HOME="$PWD/.test-data/dev-db/config" cargo run --locked -p harbor-desktop
+```
+
+Vyberte **Harbor Demo** (TUI: `F3`, výběr profilu, `Enter`; desktop:
+*Připojení*), zvolte *Připojit* a v *Databázích* otevřete `harbor_demo`.
+V SQL konzoli můžete vyzkoušet `SELECT * FROM harbor_demo.order_summary LIMIT 5`.
+Změny se ukládají do `.test-data/dev-db/data`. Volitelný `seed` za běhu doplní
+chybějící ukázky, nepřepisuje upravené řádky a nemaže vlastní data. Po práci se
+odpojte; `stop` ukončí vývojovou instanci a zachová data pro příští `start`.
+
+```bash
+bash scripts/dev-db.sh seed
+bash scripts/dev-db.sh stop
+```
+
+### Vzhled a ovládání
 
 Desktop nabízí Original (výchozí), Terra, Clarity a Nocturne. Terminál přidává
 výchozí Turbo Classic. Změna motivu nemění spojení ani formuláře. Desktop používá
@@ -31,44 +107,40 @@ přibalená otevřená písma Liberation Sans/Serif/Mono, včetně licence; Terr
 nadpisy. Fonty jsou náhradou za Inter/Merriweather z referencí. FigCraft není
 potřeba při sestavení ani při běhu.
 
-V Ubuntu 24.04 se předpokládá i běh pod LXQt: aplikace používá X11/Wayland a nemá
-závislost na konkrétním desktopu. Běh přímo v relaci LXQt zatím není ověřený;
-sestavení DEB v Ubuntu samo o sobě tuto kontrolu nenahrazuje.
-
-## TUI
-
-F10 (nebo F9 či Alt+M, pokud F10 zachytí terminál) otevře nabídku všech akcí. F1 zobrazí nápovědu, F3 profily a F5
-obnoví data. Klávesy 1–9 a 0 přepínají obrazovky (další přes `[` a `]`) (Server, Databáze, Uživatelé, Spojení,
-Proměnné, Doktor, Služba, Zálohy, Profily, Nastavení; klávesa 0 = Nastavení). Šipky a PageUp/PageDown posouvají seznam, Enter otevírá detail.
-Tab přepíná seznam a detail; v detailu šipky posouvají dlouhý text, na obrazovce
-Databáze vybírají tabulku a Enter zobrazí její strukturu. V editoru oprávnění
-mezerník přepíná zaškrtnutí a ←/→ střídá existující rozsahy. Vlevo/vpravo
-posouvá široký seznam. Ve formuláři Tab/Shift+Tab střídá pole a tlačítka.
-Esc ponechá formulář rozpracovaný; otevřete ho přes nabídku. Ctrl+C ukončuje.
-
-```bash
-harbor-tui --colors=16 --ascii
-harbor-tui --colors=mono
-ssh -t test-server harbor-tui
-```
-
-Barvy lze měnit i v nastavení. `auto` respektuje NO_COLOR a COLORTERM; jinak volí
-16 barev. Monochromatický režim používá inverzi a značku výběru. Pod 80×24 zůstává
-možnost Ctrl+C. Terminál se obnovuje guardem, panic hookem a při SIGINT/TERM/HUP.
+- **Desktop:** `Ctrl+K` nebo `F1` otevře rychlý přechod na stránky, profily
+  a již načtené objekty. `Ctrl+F` vybere filtr seznamu, `F3` otevře *Připojení*,
+  `F5` obnoví data stránky. `Ctrl+Enter` v *Připojení* naváže spojení a v konzoli
+  spustí příkaz. Přehled zkratek najdete v *Nastavení*.
+- **[Terminál](docs/TUI.md):** `:` nebo `F10` otevře nabídku s hledáním,
+  `F1` nápovědu, `F3` profily. Minimální velikost je 56 × 16. Před ukončením
+  přes `Ctrl+C` vyčkejte na dokončení úloh na *Zálohách* (`8`).
 
 ## Data a změny
 
-Profily a samostatná volba motivu každého klienta: `$XDG_CONFIG_HOME/harbor/settings.json`,
-jinak `~/.config/harbor/settings.json`. Zápis je atomický a zamčený s načtením aktuální
-konfigurace. Žádný profil neobsahuje heslo. Připojení mají pool nejvýše jedné relace;
-pracovní vlákno s Tokio přijímá typované zprávy, má časové limity a rušení při změně
-serveru. Výsledky staré generace se zahazují. Obnovování se nehromadí.
+Oba klienti používají `$XDG_CONFIG_HOME/harbor/settings.json`, jinak
+`~/.config/harbor/settings.json`. Sdílejí profily a interval obnovy (výchozí 5 s);
+motiv má každý vlastní. Přihlašovací heslo v profilu není. Volitelné zapamatování
+vyžaduje uložený profil, úspěšné přihlášení a dostupné systémové úložiště Secret
+Service (např. GNOME Keyring). V SSH relaci může být nutné zadat heslo ručně.
+Pokud odebrání hesla selže, odemkněte úložiště a znovu vypněte zapamatování.
+U již smazaného profilu zvolte *Dokončit odstranění hesel* v Připojení nebo přes F10.
 
-QPS = rozdíl globálního `Questions` / skutečný monotónní čas; první vzorek nemá
-rychlost, restart/reset začíná nový úsek. Čítač zahrnuje také monitoring. Graf drží
-nejvýše 120 skutečně odebraných vzorků; historie před připojením se nevymýšlí.
-Velikosti a počty řádků jsou odhady z information_schema. OS se neodhaduje.
-Při chybě se data označí jako neaktuální. Práva omezují viditelnost dat.
+Pro pouhé prohlížení použijte účet s omezenými právy a zapněte *Jen pro čtení*
+(výchozí stav nového profilu je vypnuto). V obou UI tato volba blokuje řízené
+změny, obnovu, zápisy v konzoli, ovládání služby a zápis konfigurace. Nenahrazuje
+oprávnění MariaDB ani systému. Také CLI odmítne obnovu přes tento profil,
+ale dovolí kontrolu bez zápisu (`--dry-run`).
+
+Přehled ukazuje provozní události se závažností, naměřenými údaji, doporučeným
+krokem a přechodem do detailu. Uvádí i mezery v měření. V `--demo` si můžete
+vyzkoušet [vyhledání blokující relace](docs/OPERATIONS.md#aplikace-čeká-na-zápis).
+
+QPS se počítá ze změny čítače `Questions` za skutečně uplynulý čas. Od globální
+hodnoty se odečítají dotazy vlastní monitorovací relace, ne dalších spojení.
+První vzorek nemá rychlost; restart, reset čítače či nové spojení začínají nový úsek.
+Graf drží nejvýše 120 vzorků. Počty tabulek a velikosti v přehledu se běžně měří
+nejvýše jednou za 60 s. Velikosti a počty řádků jsou odhady z `information_schema`.
+Při chybě obnovy mohou být zobrazená data neaktuální. Viditelnost závisí na právech.
 
 ### Správa (od verze 0.2)
 
@@ -89,7 +161,7 @@ Při chybě se data označí jako neaktuální. Práva omezují viditelnost dat.
   běhu), výchozí hodnotou, rozsahem a popisem; přes 30 klíčových parametrů s českým
   vysvětlením. `SET GLOBAL` s kontrolou typu a rozsahu (velikosti s příponou K/M/G)
   a s ověřením, že se vlastnosti proměnné na serveru mezitím nezměnily. Změna platí do
-  restartu serveru; trvalý zápis do konfigurace přinese verze s přístupem k hostiteli.
+  restartu serveru. Trvalý zápis přes *Uložit do konfigurace* vyžaduje přístup k hostiteli.
 - **Doktor:** kontrola podle pravidel bez zápisu: anonymní účty, účty bez hesla,
   vzdálený root, využití spojení, neúspěšná připojení, buffer pool, dočasné tabulky na
   disku, tabulky bez PK a MyISAM, fragmentace, binlogy bez expirace, slow log, dlouhé
@@ -102,37 +174,43 @@ Při chybě se data označí jako neaktuální. Práva omezují viditelnost dat.
   netransakční (MyISAM, Aria) jsou v manifestu označené. Archiv obsahuje jeden SQL soubor
   na databázi (tabulky, data, pohledy, procedury, funkce, triggery, události, sekvence)
   a `manifest.json` s kontrolními součty SHA-256. Binární data jsou v hexadecimálním zápisu,
-  generované sloupce se neukládají. Volitelné šifrování AES-256 heslem. Soubor má práva
-  0600 a vzniká pod dočasným názvem; zrušená nebo neúspěšná záloha nic nezanechá.
-- **Obnova** do nové databáze (kopie vedle originálu) nebo nahrazení existující (vyžaduje
-  opsat název). Před obnovou se ověří kontrolní součet. Pohledy závislé na jiných pohledech
-  se vytvoří ve správném pořadí. SQL soubor obnoví i samotný klient:
-  `unzip -p záloha.zip shop.sql | mariadb`.
-- **Ověření** archivu: kontrolní součty a úplné rozparsování SQL bez zápisu na server.
+  hodnoty generovaných sloupců se neukládají. Volitelné AES-256 šifruje SQL soubory,
+  **nikoli manifest**. Archiv vzniká s právy 0600 pod dočasným názvem `.part`
+  a před zveřejněním a promazáním starších archivů se ověří.
+- **Obnova** do nové databáze (kopie vedle originálu) nebo nahrazení existující
+  (v UI vyžaduje opsat název). Před obnovou se ověří kontrolní součet vybrané položky.
+  Nahrazení nejprve smaže původní databázi. Obnova není atomická; chyba nebo zrušení
+  může zanechat neúplná data. Obnovujte jen archivy z důvěryhodného zdroje.
+- **Ověření** archivu: kontrolní součty a rozdělení SQL na příkazy bez připojení
+  k serveru. Neověřuje původ archivu ani nenahrazuje zkušební obnovu.
 - Zálohy a obnovy běží na pozadí s vlastním spojením, ukazují průběh a lze je zrušit;
   sledování serveru mezitím pokračuje.
-- **Příkazová řádka** (oba programy, bez okna): `harbor-tui backup --profile NÁZEV
-  [--databases a,b] [--dir ADRESÁŘ] [--keep N] [--password-file SOUBOR]`, dále `restore`,
-  `verify` a `backups`. Heslo nikdy v argumentech, jen v souboru s právy 600.
-  `--keep N` maže jen nejstarší zálohy daného profilu pojmenované Harborem.
-- **Plánované zálohy** jako uživatelský časovač systemd (`~/.config/systemd/user`),
-  s náhledem jednotek před instalací. Pro běh bez přihlášení je třeba `loginctl enable-linger`.
+- **Plánované zálohy** používají uživatelský časovač systemd v
+  `$XDG_CONFIG_HOME/systemd/user`, jinak `~/.config/systemd/user`.
+  [Starší plány znovu nainstalujte](docs/OPERATIONS.md#plánované-zálohy),
+  aby kontrolovaly otisk připojení (`--profile-pin`). Pro běh bez
+  přihlášení musí být aktivní uživatelský správce systemd (např. přes *linger*).
+
+`harbor` i `harbor-tui` podporují `backup`, `backups`, `inspect SOUBOR.zip [--json]`,
+`verify` a `restore` bez okna a bez TTY. Viz [příklady, hesla a retence](docs/OPERATIONS.md#záloha-na-konci-směny)
+a [kontrola cíle přes `restore --dry-run`](docs/OPERATIONS.md#kontrola-před-obnovou).
+CLI s `--replace` bez `--dry-run` se před smazáním cíle neptá.
 
 ### Služba, logy a konfigurace (od verze 0.4)
 
-V profilu lze nastavit **přístup k serveru**: lokálně (Harbor běží na stejném stroji) nebo
+Přístup k hostiteli je ve výchozím stavu vypnutý a je nezávislý na SQL spojení.
+V profilu ho lze nastavit lokálně (Harbor běží na stejném stroji) nebo
 přes **SSH** (`uživatel@hostitel`, přihlášení klíčem nebo agentem; SSH běží v dávkovém režimu
-a nikdy nečeká na heslo). Administrativní příkazy získají práva přes `sudo -n` (pravidlo
-NOPASSWD jen pro vybrané příkazy, návrh je v aplikaci) nebo lokálně přes `pkexec`.
+a nevytváří tunel pro SQL). Zkontrolujte cíl a název služby. Příkazy běží s právy
+daného uživatele, volitelně přes `sudo -n` nebo lokálně přes `pkexec`.
 
 - **Služba a logy:** stav jednotky systemd, PID, doba běhu, obsazení disku s daty;
   spuštění, restart, zastavení (opsat název služby); journal nebo error log s filtrem.
 - **Trvalá konfigurace:** Harbor spravuje jen vlastní soubor `zz-harbor.cnf` ve skupině
   `[mariadb]` (`/etc/my.cnf.d` na AlmaLinux, `/etc/mysql/mariadb.conf.d` na Ubuntu).
-  Před zápisem nový soubor ověří binárkou serveru (`mariadbd --defaults-file=… --help`),
-  předchozí verzi uloží jako `.bak`. Změny se projeví po restartu.
-- Všechny příkazy jsou pevné programy s argumenty; hodnoty jsou ověřené a pro SSH
-  escapované pro vzdálený shell.
+  Pokud najde binárku serveru, vyzkouší nový soubor přes `--defaults-file=… --help --verbose`.
+  Předchozí verzi uloží jako `zz-harbor.cnf.harbor-<čas>.bak`. Změny se projeví
+  po restartu, pokud server načítá zvolený adresář.
 
 ### Diagnostika (od verze 0.5)
 
@@ -142,56 +220,36 @@ NOPASSWD jen pro vybrané příkazy, návrh je v aplikaci) nebo lokálně přes 
 - **Výkon a dotazy:** nejnáročnější dotazy podle celkového času z `performance_schema`,
   tabulky `mysql.slow_log` nebo souboru slow logu (přes přístup k serveru).
 - **Replikace:** repliky a jejich chyby, start/stop, Galera, binární logy a jejich mazání.
-- **SQL konzole:** čtení bezpečně v transakci READ ONLY (1000 řádků, 60 s), zápis jen po
-  potvrzení, export CSV. Chyby serveru se zobrazují celé.
-- **Profil jen pro čtení** pro produkční servery: Harbor pak nic nemění.
+- **SQL konzole:** jeden příkaz na samostatném spojení, čtení v transakci
+  `READ ONLY` (nejvýše 1 000 řádků, pro `SELECT` a `WITH` limit 60 s),
+  zápis po potvrzení, historie a export CSV. Do vlastního SQL nevkládejte hesla.
 
 ### Porovnání serverů (od verze 0.6)
 
 Připojený server lze porovnat s jiným uloženým profilem: proměnné (bez těch, které se
 liší vždy), účty a role včetně oprávnění a schémata (databáze, tabulky, sloupce, indexy).
 Výsledek je seznam rozdílů „jen vlevo / jen vpravo / liší se“ s hodnotami vedle sebe
-a exportem do CSV. Typické použití: vývoj proti produkci, primár proti replice.
+a exportem do CSV. Verze 0.6.1 upozorní na omezený seznam účtů a zohlední také
+kolace a výrazy generovaných sloupců, prefixy a typy indexů i oprávnění k rutinám.
+Nejde o porovnání datových řádků ani automatickou synchronizaci.
 
-Každá změna má potvrzení se serverem, popisem a **přesným SQL**, které se provede
-(hesla i jejich hashe jsou skryté). Smazání databáze, účtu nebo role vyžaduje opsat
-název. Heslo se serveru posílá jen jako hash `mysql_native_password`. Změna hesla
-odmítne neznámý nebo vícenásobný autentizační mechanismus. KILL QUERY znovu porovná
-údaje o cíli a ukončuje podle QUERY_ID; mezi kontrolou a KILL zůstává krátké okno.
+### Před potvrzením změny
 
-Demo simuluje databáze, účty, role, proměnnou max_connections, údržbu a ukončení
-dotazu; ostatní zápisy výslovně odmítá. Demo hodnoty se nikdy nepoužívají jako náhrada
-selhaného skutečného spojení.
+U řízených databázových změn v UI zkontrolujte server, cíl a náhled SQL.
+Při správě účtů se v náhledu skrývají hesla i jejich hashe. Změna hesla podporuje
+jen samostatný `mysql_native_password`. Smazání databáze, účtu nebo role vyžaduje
+opsat název. `KILL QUERY` znovu porovná údaje o cíli a ukončuje dotaz podle
+`QUERY_ID`; kontrola a ukončení nejsou atomické. Po výpadku spojení nebo timeoutu
+nejprve ověřte výsledek na serveru, teprve pak případně opakujte zápis.
 
 ## Kontroly a balíčky
 
-```bash
-cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
-python3 scripts/test-pty.py
-bash scripts/test-instances.sh
-bash scripts/test-host.sh
-bash scripts/test-replication.sh
-bash scripts/test-keyring.sh
-bash scripts/package.sh
-bash scripts/smoke-packages.sh
-bash scripts/test-upgrade.sh
-bash scripts/test-ssh-tmux.sh
-```
+`cargo test --locked --workspace` vynechá integrace s externími službami. `scripts/test-instances.sh`
+používá oddělené kontejnery MariaDB 10.5, 10.11 a 11.4 bez TCP; nejde o vývojovou
+instanci výše. Testy mění data, nepoužívejte je na vlastním serveru.
 
-Změna pouze balicích metadat může na vývojovém AlmaLinux využít dříve sestavené
-Ubuntu binárky: `bash scripts/build-ubuntu.sh --repackage`. Skript ověří shodu
-zdrojů s původním sestavením, přebalí DEB v Ubuntu 24.04 a porovná binárky po bajtech.
-Původní balíčky zachová v `previous-revision`. Při změně kódu vyžaduje úplné sestavení.
-
-Skript test-instances vyžaduje rootless Podman a založí pouze projektové izolované
-MariaDB 10.11/11.4 bez TCP. Integrační test vyžaduje explicitní cestu socketu pod
-`.test-data` a kontrolní tabulku instance. Testuje čtení, chybné heslo, omezený účet,
-zápisy i ukončení dotazu při zachování relace. Produkční připojení nepoužívejte.
-
-package.sh povoluje DEB pouze na Ubuntu 24.04, RPM pouze na AlmaLinux 9. Každý systém
-vytvoří samostatné `harbor` a `harbor-tui` do `dist/<distribuce-verze>/` s SHA256SUMS.
-Neinstaluje MariaDB ani službu a nemění firewall nebo SELinux. Balíčky nemají
-odinstalační skripty odstraňující uživatelské profily. Instalace/upgrade/odinstalace,
-skutečné GUI X11/Wayland, SSH a tmux vyžadují vlastní ověření v cílových systémech.
+`scripts/package.sh` sestavuje offline samostatné balíčky `harbor` a `harbor-tui`:
+DEB jen na Ubuntu 24.04, RPM jen na AlmaLinux 9. Neinstalují MariaDB ani službu
+a nemění firewall nebo SELinux. [Postup, výsledky a omezení](docs/VALIDATION.md)
+rozlišují sestavení, kontrolu rozbaleného DEB bez instalace, testy instalace
+v kontejnerech a upgrade ze syntetické revize.

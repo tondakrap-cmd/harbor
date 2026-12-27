@@ -1,3 +1,7 @@
+ARCHIV – původní zadání před implementací, nikoli pokyn k zahájení nového projektu.
+Harbor 0.6.1 je implementovaný. Aktuální postup: START_HERE.md a README.md.
+Následuje původní text:
+
 Vyvíjej aplikaci Harbor podle PROJECT_BRIEF.md, docs/ARCHITECTURE.md a docs/TUI.md. Nejprve si tyto soubory přečti a prohlédni design/DESIGN_HANDOFF.md, design/themes.json, design/tui-themes.json a náhledy všech čtyř desktopových skinů. Konverzace, ve které vznikly návrhy, není pro práci potřeba.
 
 Produkt je správce MariaDB v Rustu pro Ubuntu a AlmaLinux se dvěma povinnými rozhraními: desktopovým GUI a terminálovým TUI. Oba klienti sdílejí harbor-core a podporují stejné databázové operace. Povinné výstupy jsou samostatné balíčky harbor a harbor-tui ve formátu DEB i RPM, celkem čtyři instalační soubory pro první cílovou matici. TUI se musí instalovat a spouštět bez desktopových závislostí, také v SSH relaci.

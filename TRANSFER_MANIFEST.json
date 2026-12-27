@@ -1,4 +1,5 @@
 {
+  "archive_note": "Historický manifest předání návrhů před implementací. Údaje včetně implementation_included, velikostí a kontrolních součtů popisují původní balíček, nikoli současný repozitář ani vydání Harboru 0.6.1. Aktuální návod: README.md.",
   "project": "Harbor",
   "purpose": "Rust desktop and TUI implementation brief with design references",
   "clients": [

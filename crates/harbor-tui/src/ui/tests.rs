@@ -320,6 +320,640 @@ fn type_text(app: &mut App, text: &str) {
     }
 }
 #[test]
+fn overview_drills_into_exact_threads_and_never_kills_by_lock_row_number() {
+    let mut app = demo();
+    for target in [IncidentTarget::Processes, IncidentTarget::Locks] {
+        key(&mut app, K::Char('1'));
+        let triage = app.session.triage();
+        app.selected = triage
+            .findings
+            .iter()
+            .position(|i| i.target == target && i.thread.is_some())
+            .unwrap();
+        let id = triage.findings[app.selected].thread.unwrap();
+        app.filters[PROCESSES] = "previous filter".into();
+        let screen = render(&app, 80, 24);
+        assert!(screen.contains("Incidenty") && screen.contains("Další krok"));
+        key(&mut app, K::Enter);
+        settle(&mut app);
+        assert_eq!(app.page, PROCESSES);
+        assert_eq!(app.selected_key, Some(RowKey::Process(id)));
+        assert!(app.confirm.is_none() && app.filter().is_empty());
+    }
+    assert!(app.locks_view);
+    app.run(Action::KillQuery);
+    assert!(
+        app.confirm.is_none(),
+        "idle blocker must not target the unrelated first query"
+    );
+    type_text(&mut app, "/#1871");
+    key(&mut app, K::Enter);
+    app.run(Action::KillQuery);
+    assert!(
+        matches!(&app.confirm.as_ref().unwrap().action, Pending::Server(Change::KillQuery{target}) if target.id==1871)
+    );
+    key(&mut app, K::Esc);
+    key(&mut app, K::Char('b'));
+    assert_eq!(app.selected_key, Some(RowKey::Process(1842)));
+
+    app.session
+        .locks
+        .as_mut()
+        .unwrap()
+        .transactions
+        .push(Transaction {
+            thread: 1900,
+            user: "different owner".into(),
+            ..Default::default()
+        });
+    app.focus_thread(1900);
+    key(&mut app, K::Char('b'));
+    assert_eq!(
+        app.selected_key,
+        Some(RowKey::Process(1900)),
+        "not waiting on the first root blocker"
+    );
+    app.run(Action::KillConnection);
+    assert!(
+        app.confirm.is_none(),
+        "lock owner differs from the process snapshot"
+    );
+}
+
+#[test]
+fn metadata_wait_focus_does_not_bounce_back_to_overview() {
+    let mut app = demo();
+    app.page = PROCESSES;
+    app.locks_view = true;
+    let snapshot = std::sync::Arc::make_mut(app.session.snapshot.as_mut().unwrap());
+    snapshot.processes.push(Process {
+        id: 7,
+        query_id: 1,
+        user: "commerce_app".into(),
+        host: "localhost".into(),
+        database: "commerce".into(),
+        command: "Query".into(),
+        seconds: 4,
+        state: "Waiting for table metadata lock".into(),
+        query: "ALTER TABLE orders ADD COLUMN x INT".into(),
+    });
+    app.session.locks = Some(LockReport {
+        transactions: vec![],
+        metadata_waits: vec![MetadataWait {
+            thread: 7,
+            seconds: 4,
+            database: "commerce".into(),
+            query: "ALTER TABLE orders ADD COLUMN x INT".into(),
+        }],
+        ..Default::default()
+    });
+    app.focus_thread(7);
+    assert_eq!(app.page, PROCESSES);
+    assert_eq!(app.selected_key, Some(RowKey::Process(7)));
+    assert!(!app.status_line().contains("už není v seznamu"));
+}
+
+#[test]
+fn replication_incident_follows_exact_channel_including_the_default() {
+    let mut app = demo();
+    for name in ["east", "", "gone"] {
+        let incident = Incident {
+            severity: Severity::Critical,
+            title: "Replikace neběží".into(),
+            target: IncidentTarget::Replication,
+            channel: Some(name.into()),
+            thread: None,
+            next_step: String::new(),
+            evidence: String::new(),
+        };
+        app.drilldown(&incident);
+        assert_eq!(app.ui.pending_channel.as_deref(), Some(name));
+        assert!(app.session.replication.is_none());
+        app.session.replication = Some(Replication {
+            channels: ["other", "east", ""]
+                .into_iter()
+                .map(|n| ReplicaChannel {
+                    name: n.into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        app.follow_drilldown();
+        if name == "gone" {
+            assert_eq!(app.page, SERVER);
+            assert!(app.status_line().contains("kanál"));
+            break;
+        }
+        let expected = RowKey::Variable(format!("channel:{name}"));
+        assert_eq!(app.row_keys()[app.selected], expected);
+        app.session
+            .replication
+            .as_mut()
+            .unwrap()
+            .channels
+            .rotate_left(1);
+        app.reconcile_selection();
+        assert_eq!(app.row_keys()[app.selected], expected);
+        app.run(Action::ReplicaStop);
+        assert!(matches!(&app.confirm.as_ref().unwrap().action,
+            Pending::Server(Change::ReplicaControl {connection, ..}) if connection == name));
+        key(&mut app, K::Esc);
+        settle(&mut app);
+    }
+}
+
+fn test_restore() -> RestoreRequest {
+    RestoreRequest {
+        path: "does-not-exist.zip".into(),
+        encryption: None,
+        database: "commerce".into(),
+        target: "shop".into(),
+        replace: true,
+    }
+}
+
+#[test]
+fn quit_is_blocked_even_before_restore_job_arrives() {
+    let mut app = demo();
+    // The in-memory demo worker rejects the restore, but only after polling.
+    assert!(app.session.start_job(JobSpec::Restore(test_restore())));
+    assert!(app.session.has_pending_jobs() && app.session.jobs.is_empty());
+    assert!(render(&app, 56, 16).contains("Úloha běží"));
+    app.key(KeyEvent::new(K::Char('c'), M::CONTROL));
+    assert!(!app.quit && app.status_line().contains("Počkejte"));
+    app.run(Action::Quit);
+    assert!(!app.quit);
+    app.finish_jobs();
+    assert!(!app.session.has_pending_jobs());
+    app.run(Action::Quit);
+    assert!(app.quit);
+}
+
+#[test]
+fn backup_start_is_refused_while_restore_waits_for_a_snapshot() {
+    let mut app = demo();
+    std::sync::Arc::make_mut(app.session.snapshot.as_mut().unwrap()).demo = false;
+    assert!(app.session.start_job(JobSpec::Restore(test_restore())));
+    assert!(app.session.restore_blocks_writes());
+    key(&mut app, K::Char('8'));
+    key(&mut app, K::Char('n'));
+    assert!(app.dialog.is_none());
+    assert!(
+        app.status_line().contains("obnov") || app.status_line().contains("úloh"),
+        "{}",
+        app.status_line()
+    );
+}
+
+#[test]
+fn quit_waits_for_apply_and_write_console_but_not_periodic_reads() {
+    let mut app = demo();
+    assert!(app.session.request(Operation::Refresh));
+    app.run(Action::Quit);
+    assert!(app.quit, "periodic reads must not block quit");
+
+    let mut app = demo();
+    assert!(app
+        .session
+        .request(Operation::Apply(Change::ResetStatementStats)));
+    app.run(Action::Quit);
+    assert!(!app.quit);
+    app.finish_jobs();
+    app.run(Action::Quit);
+    assert!(app.quit);
+
+    let mut app = demo();
+    app.session
+        .console("commerce", "DELETE FROM orders", true)
+        .unwrap();
+    app.run(Action::Quit);
+    assert!(!app.quit);
+    app.finish_jobs();
+    app.run(Action::Quit);
+    assert!(app.quit);
+}
+
+#[test]
+fn accepted_restore_blocks_another_restore_and_all_other_server_writes() {
+    let mut app = demo();
+    // The demo rejects a restore at poll time; until then it is an accepted job.
+    assert!(app.session.start_job(JobSpec::Restore(test_restore())));
+    assert!(app.session.restore_blocks_writes());
+    for action in [
+        Pending::Restore(test_restore()),
+        Pending::Server(Change::ResetStatementStats),
+        Pending::ConsoleWrite("commerce".into(), "DELETE FROM orders".into()),
+        Pending::Service(ServiceAction::Start, "mariadb".into()),
+        Pending::Service(ServiceAction::Restart, "mariadb".into()),
+        Pending::WriteConfig(Vec::new()),
+    ] {
+        let mut confirm = Confirmation::new(action);
+        confirm.yes = true;
+        confirm.typed = "shop".into();
+        app.confirm = Some(confirm);
+        assert!(render(&app, 80, 24).contains("Zápis zablokován"));
+        key(&mut app, K::Enter);
+        assert!(app.status_line().contains("dokončení obnovy"));
+        assert!(app.confirm.is_none() && !app.session.host_busy());
+    }
+    settle(&mut app);
+    assert!(
+        !app.session.restore_blocks_writes(),
+        "no job started in demo"
+    );
+}
+
+#[test]
+fn restore_cache_invalidation_reloads_pages_and_incident_links_without_f5() {
+    let mut app = demo();
+    let generation = app.session.worker.generation();
+    let pages = [
+        (HEALTH, IncidentTarget::Health),
+        (PERFORMANCE, IncidentTarget::Performance),
+        (REPLICATION, IncidentTarget::Replication),
+    ];
+    for (page, _) in pages {
+        app.run(Action::Page(page));
+        settle(&mut app);
+    }
+    for via_incident in [false, true] {
+        assert!(app.session.health.is_some());
+        assert!(app.session.performance.is_some());
+        assert!(app.session.replication.is_some());
+        // Model the same-generation invalidation in Session::finish_jobs.
+        // Include in-flight autoload markers whose old replies get discarded.
+        app.session.health = None;
+        app.session.performance = None;
+        app.session.replication = None;
+        app.loaded_health = Some(generation);
+        app.loaded_performance = Some(generation);
+        app.loaded_replication = Some(generation);
+        app.session.stale = true;
+        app.autoload();
+        assert!(!app.busy());
+        assert_eq!(
+            (
+                app.loaded_health,
+                app.loaded_performance,
+                app.loaded_replication
+            ),
+            (None, None, None)
+        );
+        app.session.stale = false;
+        settle(&mut app);
+        assert!(app.session.replication.is_some(), "refresh the open page");
+        for (page, target) in pages {
+            if via_incident {
+                app.run(Action::Page(SERVER));
+                let mut incident = app.session.triage().findings.remove(0);
+                incident.target = target;
+                incident.thread = None;
+                incident.channel = (target == IncidentTarget::Replication).then(String::new);
+                app.drilldown(&incident);
+            } else {
+                app.run(Action::Page(page));
+            }
+            settle(&mut app);
+            assert_eq!(app.page, page);
+            assert_eq!(app.session.worker.generation(), generation);
+            assert!(match page {
+                HEALTH => app.session.health.is_some(),
+                PERFORMANCE => app.session.performance.is_some(),
+                REPLICATION => app.session.replication.is_some(),
+                _ => unreachable!(),
+            });
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn quit_waits_for_an_already_running_local_job() {
+    let mut app = demo();
+    let path = std::env::temp_dir().join(format!("harbor-tui-verify-{}.fifo", std::process::id()));
+    // Hold the verifier at open(2) until a writer appears, without timing races.
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .unwrap()
+        .success());
+    assert!(app.session.start_job(JobSpec::Verify {
+        path: path.clone(),
+        encryption: None
+    }));
+    assert!(app.session.jobs_running());
+    app.key(KeyEvent::new(K::Char('c'), M::CONTROL));
+    app.run(Action::Quit);
+    assert!(!app.quit && !app.session.jobs[0].cancel_requested());
+    let writer = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    app.finish_jobs();
+    drop(writer);
+    std::fs::remove_file(path).unwrap();
+    app.key(KeyEvent::new(K::Char('c'), M::CONTROL));
+    assert!(app.quit);
+}
+
+#[test]
+fn stale_data_blocks_open_confirmations_even_after_recovery() {
+    let mut app = demo();
+    for action in [
+        Pending::Server(Change::CreateDatabase {
+            name: "shop".into(),
+            collation: "utf8mb4_unicode_ci".into(),
+        }),
+        Pending::Restore(test_restore()),
+        Pending::ConsoleWrite("commerce".into(), "DELETE FROM orders".into()),
+        Pending::Service(ServiceAction::Restart, "mariadb".into()),
+        Pending::WriteConfig(vec![("max_connections".into(), "200".into())]),
+    ] {
+        let mut confirm = Confirmation::new(action);
+        confirm.yes = true;
+        confirm.typed = "shop".into();
+        assert!(confirm.blocked(&app.session).is_none());
+        app.confirm = Some(confirm);
+        app.session.stale = true;
+        app.tick();
+        app.session.stale = false;
+        let preview = render(&app, 56, 16);
+        assert!(preview.contains("Zápis zablokován") && !preview.contains("PROVÉST"));
+        key(&mut app, K::Enter);
+        assert!(app.confirm.is_none() && app.status_line().contains("Neaktuální"));
+        assert!(!app.busy() && !app.session.has_pending_jobs() && app.session.console.is_none());
+    }
+    app.confirm = Some(Confirmation::new(Pending::Restore(test_restore())));
+    type_text(&mut app, "shop");
+    key(&mut app, K::Tab);
+    app.session.stale = true;
+    key(&mut app, K::Enter); // No tick between going stale and pressing Enter.
+    assert!(!app.session.has_pending_jobs() && app.status_line().contains("Neaktuální"));
+}
+
+#[test]
+fn kill_checks_the_target_again_on_enter() {
+    for action in [Action::KillQuery, Action::KillConnection] {
+        let mut app = demo();
+        app.run(Action::Page(PROCESSES));
+        app.focus_thread(1900);
+        app.run(action);
+        key(&mut app, K::Tab);
+        fn process(app: &mut App) -> &mut Process {
+            let snapshot = std::sync::Arc::make_mut(app.session.snapshot.as_mut().unwrap());
+            snapshot
+                .processes
+                .iter_mut()
+                .find(|p| p.id == 1900)
+                .unwrap()
+        }
+        process(&mut app).seconds += 1;
+        assert!(app
+            .confirm
+            .as_ref()
+            .unwrap()
+            .blocked(&app.session)
+            .is_none());
+        if action == Action::KillQuery {
+            process(&mut app).query_id += 1;
+        } else {
+            process(&mut app).host = "another host".into();
+        }
+        key(&mut app, K::Enter);
+        assert!(!app.busy() && app.confirm.is_none() && app.status_line().contains("Cíl KILL"));
+    }
+}
+
+#[test]
+fn schedule_preview_names_endpoint_and_rechecks_disk_at_install() {
+    let mut app = demo();
+    let dir = std::env::temp_dir().join(format!("harbor-tui-timer-{}", std::process::id()));
+    let store = ConfigStore::at(dir.clone());
+    let live = Profile {
+        id: "stable".into(),
+        name: "A".into(),
+        user: "dba".into(),
+        transport: Transport::Tcp {
+            host: "local.test".into(),
+            port: 3310,
+        },
+        ..Default::default()
+    };
+    app.settings = store.update(|s| s.profiles = vec![live.clone()]).unwrap();
+    app.store = Some(store);
+    app.session.profile = Some(live);
+    std::sync::Arc::make_mut(app.session.snapshot.as_mut().unwrap()).demo = false;
+    app.run(Action::ScheduleCreate);
+    let d = app.dialog.as_mut().unwrap();
+    d.focus = d.fields.len() + 1;
+    key(&mut app, K::Enter);
+    assert!(render(&app, 80, 24).contains("Cíl: dba@local.test:3310"));
+    let Pending::Schedule(plan) = &mut app.confirm.as_mut().unwrap().action else {
+        panic!("expected schedule")
+    };
+    plan.keep = 0; // Even on a regression, render_units refuses installation.
+    app.store
+        .as_ref()
+        .unwrap()
+        .update(|s| {
+            s.profiles[0].transport = Transport::Tcp {
+                host: "different.test".into(),
+                port: 3310,
+            };
+        })
+        .unwrap();
+    key(&mut app, K::Tab);
+    key(&mut app, K::Enter);
+    assert!(app.status_line().contains("neodpovídá") && app.dialog.is_some());
+    key(&mut app, K::Enter);
+    assert!(app.confirm.is_none() && app.dialog.is_some());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn archive_path_survives_f5_and_completed_job_redraw() {
+    let mut app = demo();
+    let dir = std::env::temp_dir().join(format!("harbor-tui-reload-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    for name in ["backup-a.zip", "backup-b.zip", "unrelated.zip"] {
+        std::fs::write(dir.join(name), b"test").unwrap();
+    }
+    app.settings.backup_dir = dir.display().to_string();
+    app.filters[BACKUPS] = "backup-".into();
+    app.run(Action::Page(BACKUPS));
+    for manual in [true, false] {
+        app.backups.reverse();
+        app.selected = 0;
+        let path = app.archives()[0].path.clone();
+        if manual {
+            key(&mut app, K::F(5));
+        } else {
+            app.jobs_finished_seen = usize::MAX;
+            app.autoload();
+        }
+        assert_eq!(app.selected, 1);
+        assert_eq!(app.selected_backup().unwrap().path, path);
+        assert_eq!(app.selected_key, Some(RowKey::Backup(path)));
+    }
+    assert_eq!(
+        job_result("Obnova • profil A", &Ok("Hotovo".into())),
+        "✓ Obnova • profil A: Hotovo"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn command_palette_handles_empty_matches_and_live_filter_can_be_cancelled() {
+    let mut app = demo();
+    type_text(&mut app, ":xyzzy");
+    key(&mut app, K::End);
+    key(&mut app, K::Enter);
+    assert!(render(&app, 56, 16).contains("Nic nenalezeno"));
+    app.key(KeyEvent::new(K::Char('u'), M::CONTROL));
+    type_text(&mut app, "vykon");
+    key(&mut app, K::Enter);
+    settle(&mut app);
+    assert_eq!(app.page, PERFORMANCE);
+    key(&mut app, K::Char('s'));
+    let stats = app.statements();
+    assert!(stats
+        .windows(2)
+        .all(|pair| pair[0].average_ms() >= pair[1].average_ms()));
+    type_text(&mut app, "4/#1842");
+    assert_eq!(app.processes().len(), 1);
+    key(&mut app, K::Enter);
+    type_text(&mut app, "/xyzzy");
+    assert!(render(&app, 80, 24).contains("Filtru nic"));
+    key(&mut app, K::Esc);
+    assert_eq!(app.filter(), "#1842");
+    assert_eq!(app.selected_key, Some(RowKey::Process(1842)));
+    type_text(&mut app, "xa");
+    assert!(app.processes().iter().all(|p| p.running_query()));
+    type_text(&mut app, "d");
+    assert!(app.processes().iter().all(|p| p.long_query()));
+}
+
+#[test]
+fn small_and_wide_views_keep_target_mode_staleness_and_help_visible() {
+    let mut app = demo();
+    app.session.profile.as_mut().unwrap().read_only = true;
+    std::sync::Arc::make_mut(app.session.snapshot.as_mut().unwrap()).demo = false;
+    app.session.stale = true;
+    for (w, h) in [(56, 16), (80, 24), (115, 27), (155, 42)] {
+        for (page, name) in PAGES.iter().enumerate() {
+            app.page = page;
+            let screen = render(&app, w, h);
+            assert!(screen.contains("JEN ČTENÍ") && screen.contains("NEAKTUÁLNÍ"));
+            assert!(!screen.contains("Živý snímek"));
+            assert!(screen.contains(&format!("[{name}]")));
+        }
+    }
+    assert!(render(&app, 55, 15).contains("56 × 16"));
+    key(&mut app, K::Char('?'));
+    assert!(render(&app, 56, 16).contains("Nápověda"));
+    key(&mut app, K::End);
+    assert!(render(&app, 56, 16).contains("Potvrzení"));
+}
+
+#[test]
+fn editor_moves_over_unicode_masks_secrets_and_restores_history_draft() {
+    let mut app = demo();
+    app.session.console_history.push("SELECT 42".into());
+    key(&mut app, K::F(2));
+    key(&mut app, K::Enter);
+    key(&mut app, K::Tab);
+    type_text(&mut app, "SELECT 'kůň'");
+    key(&mut app, K::Left);
+    key(&mut app, K::Backspace);
+    type_text(&mut app, "ň!");
+    app.key(KeyEvent::new(K::Char('p'), M::CONTROL));
+    assert_eq!(
+        app.dialog.as_ref().unwrap().fields[1].value.as_str(),
+        "SELECT 42"
+    );
+    app.key(KeyEvent::new(K::Char('n'), M::CONTROL));
+    assert_eq!(
+        app.dialog.as_ref().unwrap().fields[1].value.as_str(),
+        "SELECT 'kůň!'"
+    );
+    app.profile_dialog(None);
+    app.dialog.as_mut().unwrap().focus = 4;
+    type_text(&mut app, "never-render-password");
+    key(&mut app, K::Home);
+    assert!(!render(&app, 56, 16).contains("never-render"));
+    assert!(render(&app, 56, 16).contains("*****"));
+    app.dialog = None;
+    app.run(Action::Demo);
+    app.tick();
+    assert!(app.session.console_history.is_empty());
+}
+
+#[test]
+fn preflight_and_restore_are_distinct_and_both_validate_the_target() {
+    let mut app = demo();
+    app.page = BACKUPS;
+    app.backups_loaded = true;
+    app.session.profile.as_mut().unwrap().read_only = true;
+    std::sync::Arc::make_mut(app.session.snapshot.as_mut().unwrap()).demo = false;
+    app.backups.push(BackupFile {
+        path: std::path::PathBuf::from("test-only-archive.zip"),
+        bytes: 1,
+        modified: None,
+        manifest: Ok(Manifest {
+            format: "harbor-backup".into(),
+            format_version: 1,
+            harbor_version: String::new(),
+            server_version: "11".into(),
+            created_utc: String::new(),
+            profile: "simulace".into(),
+            encrypted: false,
+            consistent: false,
+            databases: vec![],
+            warnings: vec!["Pozor na obsah".into()],
+        }),
+    });
+    for action in [Action::BackupCheck, Action::BackupRestore] {
+        app.run(action);
+        assert_eq!(
+            render(&app, 80, 24).contains("Ověřit bez zápisu"),
+            action == Action::BackupCheck
+        );
+        let form = app.dialog.as_mut().unwrap();
+        form.fields[1].value = Zeroizing::new("mysql".into());
+        form.focus = form.fields.len() + 1;
+        key(&mut app, K::Enter);
+        assert!(app.status_line().contains("systémové"));
+        assert!(app.confirm.is_none() && !app.session.worker.busy);
+        app.dialog = None;
+    }
+    app.run(Action::BackupRestore);
+    let form = app.dialog.as_mut().unwrap();
+    form.fields[1].value = Zeroizing::new("new_copy".into());
+    form.focus = form.fields.len() + 1;
+    key(&mut app, K::Enter);
+    assert!(render(&app, 80, 24).contains("Pozor na obsah"));
+    key(&mut app, K::Tab);
+    key(&mut app, K::Enter);
+    assert!(!app.session.worker.busy && app.status_line().contains("jen pro čtení"));
+}
+
+#[test]
+fn long_confirmation_keeps_controls_visible_and_scrolls_to_last_line() {
+    let mut app = demo();
+    app.confirm = Some(Confirmation::new(Pending::ConsoleWrite(
+        "demo".into(),
+        format!("UPDATE {} THE_END", "t ".repeat(800)),
+    )));
+    let start = render(&app, 56, 16);
+    assert!(start.contains("[ ZRUŠIT ]") && !start.contains("THE_END"));
+    key(&mut app, K::End);
+    assert!(render(&app, 56, 16).contains("THE_END"));
+    key(&mut app, K::Enter);
+    assert!(app.confirm.is_none() && !app.session.worker.busy);
+}
+#[test]
 fn number_keys_switch_pages_and_every_menu_action_is_safe_everywhere() {
     let mut app = demo();
     for (i, page) in PAGES.iter().enumerate().take(10) {
@@ -366,13 +1000,31 @@ fn database_detail_table_overlay_and_maintenance_preview() {
         "warnings in the detail"
     );
     key(&mut app, K::Tab);
+    assert_eq!(app.visible_tables()[0].name, "orders (demo)");
+    key(&mut app, K::Enter);
+    settle(&mut app);
+    let orders = render(&app, 120, 35);
+    assert!(orders.contains("commerce.orders (demo)"));
+    assert!(orders.contains("CREATE TABLE `orders (demo)`"));
+    assert!(orders.contains("fk_customer (customer_id)"));
+    assert!(!orders.contains("fk_order (order_id)"));
+    key(&mut app, K::Esc);
     key(&mut app, K::Down);
     assert_eq!(app.table_cursor, 1);
+    type_text(&mut app, "/order_items");
+    key(&mut app, K::Enter);
+    assert_eq!(app.visible_tables().len(), 1);
+    assert_eq!(app.visible_tables()[0].name, "order_items (demo)");
+    assert_eq!(app.table_cursor, 0);
+    assert_eq!(app.filter(), "", "schema filter is independent");
     key(&mut app, K::Enter);
     settle(&mut app);
     assert!(app.table_overlay);
     let screen = render(&app, 120, 35);
-    assert!(screen.contains("customer_id") && screen.contains("fk_customer"));
+    assert!(screen.contains("commerce.order_items (demo)"));
+    assert!(screen.contains("CREATE TABLE `order_items (demo)`"));
+    assert!(screen.contains("fk_order (order_id)"));
+    assert!(!screen.contains("fk_customer") && !screen.contains("customer_id"));
     app.run(Action::Maintenance);
     assert!(!app.table_overlay && app.dialog.is_some());
     let dialog = app.dialog.as_mut().unwrap();
@@ -642,6 +1294,40 @@ fn service_page_shows_status_logs_and_guards_a_stop() {
     }
     settle_host(&mut app);
     assert!(render(&app, 120, 35).contains("NEBĚŽÍ"));
+    // The demo host is in-memory. Simulate the SQL refresh failure after Stop.
+    settle(&mut app);
+    app.session.stale = true;
+    assert!(app.session.can_start_service());
+    for action in [Action::ServiceRestart, Action::ServiceStop] {
+        app.run(action);
+        assert!(render(&app, 80, 24).contains("Zápis zablokován"));
+        key(&mut app, K::Esc);
+    }
+    app.run(Action::ServiceStart);
+    assert!(render(&app, 80, 24).contains("Hostitel hlásí zastavenou službu"));
+    key(&mut app, K::Enter);
+    assert!(
+        app.confirm.is_none() && !app.session.host_busy(),
+        "default is cancel"
+    );
+    app.run(Action::ServiceStart);
+    key(&mut app, K::Tab);
+    app.session.profile.as_mut().unwrap().read_only = true;
+    key(&mut app, K::Enter);
+    assert!(!app.session.host_busy() && app.status_line().contains("jen pro čtení"));
+    app.session.profile.as_mut().unwrap().read_only = false;
+    app.run(Action::ServiceStart);
+    key(&mut app, K::Tab);
+    app.session.host_status = None;
+    key(&mut app, K::Enter);
+    assert!(!app.session.host_busy() && app.status_line().contains("Spuštění nelze ověřit"));
+    settle_host(&mut app);
+    app.run(Action::ServiceStart);
+    key(&mut app, K::Tab);
+    key(&mut app, K::Enter);
+    assert!(app.session.host_busy());
+    settle_host(&mut app);
+    assert!(app.session.host_status.as_ref().unwrap().running());
 }
 #[test]
 fn a_variable_is_saved_into_harbors_option_file() {
@@ -805,6 +1491,12 @@ fn locks_performance_replication_and_console_screens_work_in_demo() {
         screen.contains("Zákazník 1 (demo)") && screen.contains("NULL"),
         "result grid"
     );
+    type_text(&mut app, "/NULL");
+    key(&mut app, K::Enter);
+    assert_eq!(app.console_grid().1.len(), 1);
+    assert!(app.console_text().contains("customer: Zákazník 3"));
+    key(&mut app, K::Char('x'));
+    assert_eq!(app.console_grid().1.len(), 5);
     app.run(Action::ConsoleRun);
     let dialog = app.dialog.as_mut().unwrap();
     dialog.fields[1].value = Zeroizing::new("DELETE FROM orders".into());

@@ -2,7 +2,7 @@
 //! binaries: `harbor backup …` works like `harbor-tui backup …`.
 use crate::*;
 use std::{
-    io::{IsTerminal, Write},
+    io::{IsTerminal, Read, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -11,22 +11,31 @@ pub const USAGE: &str = "Příkazy bez uživatelského rozhraní:
   backup  --profile NÁZEV | --profile-id ID [--databases a,b] [--dir ADRESÁŘ] [--keep N]
           [--password-file SOUBOR] [--encrypt-password-file SOUBOR]
   restore SOUBOR.zip --profile NÁZEV | --profile-id ID --database DB [--target NÁZEV]
-          [--replace] [--password-file SOUBOR] [--encrypt-password-file SOUBOR]
+          [--dry-run] [--replace] [--password-file SOUBOR] [--encrypt-password-file SOUBOR]
   verify  SOUBOR.zip [--encrypt-password-file SOUBOR]
+  inspect SOUBOR.zip [--json]
   backups [--dir ADRESÁŘ]
 
-Heslo se nikdy nepředává argumentem: --password-file (nebo proměnná HARBOR_PASSWORD_FILE)
-ukazuje na soubor čitelný jen vlastníkem (chmod 600). Bez něj se použije připojení bez hesla
-(např. root přes Unix socket). Výchozí adresář záloh: ~/.local/share/harbor/backups.
+backup před uložením kontroluje SQL a součty; --keep ponechá nejméně N záloh stejného zdroje a výběru.
+Při změně rozsahu objektů se mazání pozastaví. Staré archivy bez identity zdroje zůstanou zachovány.
+inspect čte pouze manifest. verify ověřuje obsah bez serveru. restore --dry-run kontroluje
+vybranou databázi i cílový server bez zápisu, i s --replace. Neověřuje práva ani spuštění SQL.
+Obnovujte jen důvěryhodné zálohy. Skutečná obnova s --replace smaže cíl bez možnosti vrácení!
+
+Heslo se nikdy nepředává argumentem. Přednost má --password-file, poté HARBOR_PASSWORD_FILE
+(soubor čitelný jen vlastníkem, chmod 600). Bez souboru se u profilů s uloženým heslem použije
+Secret Service. Chybí-li záznam nebo není ukládání zapnuté, připojení proběhne bez hesla
+(např. přes Unix socket). Chyba úložiště připojení zastaví. Pro časovače použijte soubor
+nebo socket. Výchozí adresář záloh: ~/.local/share/harbor/backups.
 Návratový kód: 0 úspěch, 1 chyba, 2 špatné použití.";
 
 /// Runs a command-line subcommand. None when `args` is not one (start the UI instead).
 pub fn run(args: &[String]) -> Option<i32> {
     let command = args.first()?.as_str();
-    if !["backup", "restore", "verify", "backups"].contains(&command) {
+    if !["backup", "restore", "verify", "inspect", "backups"].contains(&command) {
         return None;
     }
-    let options = match Options::parse(&args[1..]) {
+    let options = match Options::parse(command, &args[1..]) {
         Ok(options) => options,
         Err(Error::Validation(message)) => {
             eprintln!("{message}\n\n{USAGE}");
@@ -41,6 +50,7 @@ pub fn run(args: &[String]) -> Option<i32> {
         "backup" => backup(&options),
         "restore" => restore(&options),
         "verify" => verify(&options),
+        "inspect" => inspect(&options),
         _ => list(&options),
     };
     Some(match result {
@@ -63,6 +73,7 @@ struct Options {
     positional: Vec<String>,
     profile: Option<String>,
     profile_id: Option<String>,
+    profile_pin: Option<String>,
     databases: Vec<String>,
     dir: Option<PathBuf>,
     keep: Option<usize>,
@@ -71,29 +82,56 @@ struct Options {
     database: Option<String>,
     target: Option<String>,
     replace: bool,
+    dry_run: bool,
+    json: bool,
 }
 fn usage(message: &str) -> Error {
     Error::Validation(format!("Použití: {message}"))
 }
 impl Options {
-    fn parse(args: &[String]) -> Result<Self> {
+    fn parse(command: &str, args: &[String]) -> Result<Self> {
         let mut options = Self::default();
         let mut iter = args.iter();
+        let mut seen = std::collections::HashSet::new();
         while let Some(arg) = iter.next() {
+            if arg.starts_with("--") {
+                if !seen.insert(arg) {
+                    return Err(usage(&format!("opakovaná volba {}.", safe_text(arg))));
+                }
+                let valid = match arg.as_str() {
+                    "--profile" | "--profile-id" | "--password-file" => {
+                        matches!(command, "backup" | "restore")
+                    }
+                    "--encrypt-password-file" => matches!(command, "backup" | "restore" | "verify"),
+                    "--dir" => matches!(command, "backup" | "backups"),
+                    "--keep" | "--databases" | "--profile-pin" => command == "backup",
+                    "--database" | "--target" | "--replace" | "--dry-run" => command == "restore",
+                    "--json" => command == "inspect",
+                    _ => true,
+                };
+                if !valid {
+                    return Err(usage(&format!("volba {arg} nepatří k příkazu {command}.")));
+                }
+            }
             let mut value = |name: &str| {
                 iter.next()
+                    .filter(|v| !v.starts_with("--") && !v.trim().is_empty())
                     .cloned()
                     .ok_or_else(|| usage(&format!("{name} vyžaduje hodnotu.")))
             };
             match arg.as_str() {
                 "--profile" => options.profile = Some(value(arg)?),
                 "--profile-id" => options.profile_id = Some(value(arg)?),
+                "--profile-pin" => options.profile_pin = Some(value(arg)?),
                 "--databases" => {
                     options.databases = value(arg)?
                         .split(',')
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
-                        .collect()
+                        .collect();
+                    if options.databases.is_empty() {
+                        return Err(usage("--databases vyžaduje alespoň jednu databázi."));
+                    }
                 }
                 "--dir" => options.dir = Some(PathBuf::from(value(arg)?)),
                 "--keep" => {
@@ -112,16 +150,26 @@ impl Options {
                 "--database" => options.database = Some(value(arg)?),
                 "--target" => options.target = Some(value(arg)?),
                 "--replace" => options.replace = true,
-                "--password" => {
+                "--dry-run" => options.dry_run = true,
+                "--json" => options.json = true,
+                other if other == "--password" || other.starts_with("--password=") => {
                     return Err(usage(
                         "heslo nezadávejte na příkazové řádce (je vidět v seznamu procesů); použijte --password-file.",
                     ))
                 }
                 other if other.starts_with("--") => {
-                    return Err(usage(&format!("neznámá volba {other}.")))
+                    return Err(usage(&format!("neznámá volba {}.", safe_text(other.split('=').next().unwrap_or_default()))))
                 }
                 other => options.positional.push(other.to_string()),
             }
+        }
+        if options.profile.is_some() && options.profile_id.is_some() {
+            return Err(usage(
+                "zadejte pouze jednu z voleb --profile a --profile-id.",
+            ));
+        }
+        if matches!(command, "backup" | "backups") && !options.positional.is_empty() {
+            return Err(usage("adresář záloh zadejte pomocí --dir."));
         }
         if options.password_file.is_none() {
             options.password_file = std::env::var_os("HARBOR_PASSWORD_FILE").map(PathBuf::from);
@@ -135,11 +183,19 @@ impl Options {
         let settings = ConfigStore::standard()?.load()?;
         let found = match (&self.profile_id, &self.profile) {
             (Some(id), _) => settings.profile(id).cloned(),
-            (None, Some(name)) => settings
-                .profiles
-                .iter()
-                .find(|p| p.name.trim().eq_ignore_ascii_case(name.trim()))
-                .cloned(),
+            (None, Some(name)) => {
+                let mut matches = settings
+                    .profiles
+                    .iter()
+                    .filter(|p| p.name.trim().eq_ignore_ascii_case(name.trim()));
+                let found = matches.next().cloned();
+                if matches.next().is_some() {
+                    return Err(Error::Validation(
+                        "Nejednoznačný název profilu; použijte --profile-id.".into(),
+                    ));
+                }
+                found
+            }
             (None, None) => return Err(usage("zadejte --profile nebo --profile-id.")),
         };
         found.ok_or_else(|| {
@@ -165,9 +221,18 @@ impl Options {
 }
 /// Reads a password file; refuses files readable by others or owned by someone else.
 pub fn read_secret_file(path: &Path) -> Result<Secret> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = std::fs::metadata(path)
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
         .map_err(|e| Error::File(format!("soubor s heslem {}: {e}", path.display())))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| Error::File(format!("soubor s heslem {}: {e}", path.display())))?;
+    if !metadata.is_file() {
+        return Err(Error::Validation("Heslo musí být v běžném souboru.".into()));
+    }
     if metadata.mode() & 0o077 != 0 {
         return Err(Error::Validation(format!(
             "Soubor s heslem {} smí číst jen vlastník (chmod 600).",
@@ -180,9 +245,17 @@ pub fn read_secret_file(path: &Path) -> Result<Secret> {
             path.display()
         )));
     }
-    let text = std::fs::read_to_string(path)
+    let mut secret = Secret::default();
+    file.take(65537)
+        .read_to_string(&mut secret.0)
         .map_err(|e| Error::File(format!("soubor s heslem {}: {e}", path.display())))?;
-    let secret = Secret::new(text.trim_end_matches(['\n', '\r']).to_string());
+    if secret.0.len() > 65536 {
+        return Err(Error::Validation(
+            "Soubor s heslem přesahuje 64 KiB.".into(),
+        ));
+    }
+    let end = secret.0.trim_end_matches(['\n', '\r']).len();
+    secret.0.truncate(end);
     if secret.0.is_empty() {
         return Err(Error::Validation(format!(
             "Soubor s heslem {} je prázdný.",
@@ -224,6 +297,14 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 }
 fn backup(options: &Options) -> Result<String> {
     let profile = options.profile()?;
+    if let Some(expected) = &options.profile_pin {
+        if options.profile_id.is_none() || *expected != backup::profile_pin(&profile)? {
+            return Err(Error::Validation(
+                "Uložené připojení se od naplánování změnilo. Ověřte profil a vytvořte plán znovu."
+                    .into(),
+            ));
+        }
+    }
     let password = options.password_for(&profile)?;
     let databases = if options.databases.is_empty() {
         // All user databases the account can see.
@@ -247,18 +328,23 @@ fn backup(options: &Options) -> Result<String> {
     }
     let dir = options.dir();
     let path = dir.join(backup_file_name(&profile.name, SystemTime::now()));
-    let job = start_job(
+    let job = backup::start_scoped_job(
         JobSpec::Backup(BackupRequest {
             profile: profile.name.clone(),
             databases,
-            path,
+            path: path.clone(),
             encryption: options.encryption()?,
         }),
         Some((&profile, password)),
+        options.databases.is_empty(),
     )?;
     let mut message = wait(&job)?;
     if let Some(keep) = options.keep {
-        let removed = prune_backups(&dir, &profile.name, keep)?;
+        let (removed, skipped) =
+            backup::prune_after_backup(&dir, &profile, keep, &path, options.encryption()?)?;
+        if let Some(reason) = skipped {
+            message.push_str(&format!(" Staré zálohy nesmazány: {reason}"));
+        }
         if !removed.is_empty() {
             message.push_str(&format!(" Smazáno starých záloh: {}.", removed.len()));
         }
@@ -278,17 +364,58 @@ fn restore(options: &Options) -> Result<String> {
         .clone()
         .ok_or_else(|| usage("zadejte --database (databázi ze zálohy)."))?;
     let profile = options.profile()?;
-    let job = start_job(
-        JobSpec::Restore(RestoreRequest {
-            path,
-            encryption: options.encryption()?,
-            target: options.target.clone().unwrap_or_else(|| database.clone()),
-            database,
-            replace: options.replace,
-        }),
-        Some((&profile, options.password_for(&profile)?)),
-    )?;
+    let request = RestoreRequest {
+        path,
+        encryption: options.encryption()?,
+        target: options.target.clone().unwrap_or_else(|| database.clone()),
+        database,
+        replace: options.replace,
+    };
+    let spec = if options.dry_run {
+        JobSpec::Preflight(request)
+    } else {
+        JobSpec::Restore(request)
+    };
+    let job = start_job(spec, Some((&profile, options.password_for(&profile)?)))?;
     wait(&job)
+}
+fn inspect(options: &Options) -> Result<String> {
+    let manifest = read_manifest(&archive(options)?)?;
+    if options.json {
+        return serde_json::to_string_pretty(&manifest)
+            .map_err(|e| Error::File(format!("manifest: {e}")));
+    }
+    let mut lines = vec![format!(
+        "Manifest • {} • {} • server {} • {} • {}\nObsah SQL neověřen; použijte verify.",
+        safe_text(&manifest.profile),
+        safe_text(&manifest.created_utc),
+        safe_text(&manifest.server_version),
+        if manifest.encrypted {
+            "šifrováno"
+        } else {
+            "bez šifrování"
+        },
+        if manifest.consistent {
+            "konzistentní snímek"
+        } else {
+            "nekonzistentní snímek"
+        }
+    )];
+    for db in &manifest.databases {
+        lines.push(format!(
+            "{}: {} tabulek, {} řádků, {} SQL, {} / {}\n  {}  SHA-256 {}",
+            safe_text(&db.name),
+            db.tables,
+            db.rows,
+            human_bytes(db.bytes),
+            db.charset,
+            db.collation,
+            safe_text(&db.file),
+            db.sha256
+        ));
+    }
+    lines.extend(manifest.restore_warnings());
+    Ok(lines.join("\n"))
 }
 fn verify(options: &Options) -> Result<String> {
     let job = start_job(
@@ -311,19 +438,19 @@ fn list(options: &Options) -> Result<String> {
         lines.push(match &file.manifest {
             Ok(m) => format!(
                 "{}  {}  {}  {}{}",
-                file.name(),
+                safe_text(&file.name()),
                 human_bytes(file.bytes),
-                m.created_utc,
+                safe_text(&m.created_utc),
                 m.databases
                     .iter()
-                    .map(|d| d.name.as_str())
+                    .map(|d| safe_text(&d.name))
                     .collect::<Vec<_>>()
                     .join(","),
                 if m.encrypted { "  [šifrováno]" } else { "" }
             ),
             Err(error) => format!(
                 "{}  {}  nečitelná: {error}",
-                file.name(),
+                safe_text(&file.name()),
                 human_bytes(file.bytes)
             ),
         });
@@ -345,10 +472,10 @@ mod tests {
         assert_eq!(run(&args(&["backup", "--keep", "0"])), Some(2));
         assert_eq!(run(&args(&["verify"])), Some(2));
         let parsed =
-            Options::parse(&args(&["--databases", "a, b,", "--keep", "3", "x.zip"])).unwrap();
+            Options::parse("backup", &args(&["--databases", "a, b,", "--keep", "3"])).unwrap();
         assert_eq!(parsed.databases, ["a", "b"]);
         assert_eq!(parsed.keep, Some(3));
-        assert_eq!(parsed.positional, ["x.zip"]);
+        assert!(parsed.positional.is_empty());
     }
     #[test]
     fn password_files_must_be_private() {

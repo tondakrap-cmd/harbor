@@ -1,5 +1,31 @@
 # Změny
 
+## Nevydané změny po 0.6.1
+
+- Desktop i TUI sdílejí přehled incidentů: závažnost, naměřené hodnoty, doporučený
+  postup, omezení měření a přechod do diagnostiky. V simulaci lze vyřešit
+  [čekání na zámek](docs/OPERATIONS.md#aplikace-čeká-na-zápis).
+- Desktop: nová navigace a přehled, rychlý přechod na stránky a načtené
+  položky (`Ctrl+K`), oddělený výběr a připojení profilu.
+- [TUI](docs/TUI.md): vyhledávání akcí i bez diakritiky, živé filtry,
+  klávesové zkratky pro diagnostiku a práce od velikosti 56 × 16.
+- Zálohy: kontrola ZIP před zveřejněním a promazáním starších záloh,
+  `inspect SOUBOR.zip [--json]`, kontrola archivu a cíle bez zápisu v obou
+  rozhraních i přes `restore --dry-run`. CLI respektuje profil jen pro čtení
+  i při obnově. Závěrečný `COMMIT` chrání poslední zápisy při `autocommit=0`.
+  [Obnova s DDL není atomická](docs/OPERATIONS.md#kontrola-před-obnovou).
+- `--keep` rozlišuje zdroje a výběry databází. Při změně rozsahu zálohy
+  promazání pozastaví. Nové plány systemd kontrolují, zda se od naplánování
+  nezměnilo uložené připojení. Starší plány je kvůli této kontrole nutné
+  znovu nainstalovat.
+- [Vývojová MariaDB](README.md#vývojová-mariadb-bez-tcp) s opakovatelným
+  naplněním, soukromým socketem a samostatnou konfigurací.
+- [Balíčky](docs/VALIDATION.md): společné určení verze a revize, kontrola
+  rozbalených DEB v CI a zkouška upgradu ze syntetické revize 0.
+- Opravy z review: nesoulad počtu řádků se odmítne před smazáním cíle, záloha
+  neběží souběžně s obnovou, `--keep` ověřuje archivy v limitu a započte
+  generované sloupce, TUI čeká na zápisy před ukončením.
+
 ## 0.6.1
 
 - Logo: značka „H“ ze dvou sloupků mola nad vlnou, vlevo nahoře v desktopu (v barvě
