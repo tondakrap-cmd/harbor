@@ -4,8 +4,8 @@ Správce MariaDB v Rustu: desktop `harbor` (egui/eframe) a samostatný terminál
 `harbor-tui` (Ratatui/Crossterm). Oba mají 14 obrazovek nad společným jádrem.
 Pro první vyzkoušení bez serveru spusťte `harbor --demo` nebo `harbor-tui --demo`.
 
-**Pracovní verze po 0.6.1, zatím nevydaná.** Číslo sestavení v Cargo je stále
-`0.6.1`. Nové postupy níže platí pro tento zdrojový strom.
+**Harbor 0.7.0.** Číslo sestavení v Cargo je `0.7.0`. Nové postupy níže platí
+pro tento zdrojový strom.
 
 [Harbor ve službě](docs/OPERATIONS.md): bezpečné připojení, hledání blokující
 transakce, záloha, kontrola cíle před obnovou a postup při havárii.

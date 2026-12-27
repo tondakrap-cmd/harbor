@@ -1,6 +1,6 @@
 # Ověření a balení Harboru
 
-## Nevydané změny po 0.6.1: doložené dílčí kontroly
+## Harbor 0.7.0: doložené dílčí kontroly
 
 | Oblast | Co prošlo | Hranice ověření |
 | --- | --- | --- |
@@ -13,7 +13,7 @@
 | TUI a DEB | Na samostatné pracovní kopii v průběhu vývoje prošly přímý test PTY a `bash scripts/test-deb.sh`. | Zrychlené sestavení s `opt-level=0` a vypnutým LTO. Bez instalace; nejde o kontrolu finálních balíčků ani výsledek celé CI. |
 
 Instalace v Podmanu, upgrade balíčků, SSH/tmux a nativní RPM nebyly v této
-sérii ověřeny. Verze s revizí balíčku je stále `0.6.1-1`, nejde o nové vydání.
+sérii ověřeny. Verze s revizí balíčku je `0.7.0-1`.
 
 ## Harbor 0.6.1: doložený lokální běh (27. 12. 2026)
 
@@ -48,7 +48,7 @@ vytvořenému souboru. Uvedené počty platí pro původní ukázková data.
 `seed` nevrací upravená data do původního stavu. Po odpojení klientů lze
 instanci zastavit přes `bash scripts/dev-db.sh stop`. Viz [návod ke spuštění](../README.md#vývojová-mariadb-bez-tcp).
 
-## Kontroly aktuální pracovní verze
+## Kontroly aktuální verze
 
 Se spuštěnou [vývojovou MariaDB](../README.md#vývojová-mariadb-bez-tcp)
 lze zvlášť spustit test provozních událostí. Použije stejný soukromý socket
@@ -137,7 +137,7 @@ vytvoří jen vlastní formát, zvlášť `harbor` a `harbor-tui`, v
 `dist/<ID>-<VERSION_ID>/` spolu se `SHA256SUMS` a `BUILD-INFO.json`.
 Skript kontroluje verze binárek i balíčků a nepřítomnost desktopových
 závislostí v TUI. Kontrolní součty patří konkrétní dvojici balíčků.
-`--release` zde vypíše `0.6.1-1`; binárky hlásí verzi bez revize.
+`--release` zde vypíše `0.7.0-1`; binárky hlásí verzi bez revize.
 
 Na Ubuntu spusťte po sestavení `bash scripts/test-deb.sh`. Bez instalace
 ověří součty a metadata, rozbalí oba DEB, zkontroluje verze, seznamy licencí,
