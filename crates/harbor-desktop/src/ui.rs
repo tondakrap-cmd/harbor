@@ -742,6 +742,17 @@ impl Harbor {
         if let Some(id) = self.try_save(move |s| s.upsert_profile(profile)) {
             if !self.profile.id.is_empty() && self.profile.id != id {
                 self.message = "Přihlášení se změnilo. Zadejte nové heslo a zkontrolujte plány záloh. Původní heslo lze odstranit přes Dokončit odstranění hesel.".into();
+                #[cfg(windows)]
+                match schedule::previous_task(&self.profile.id) {
+                    Ok(Some(name)) => {
+                        self.ask_text.clear();
+                        self.ask = Some(Ask::Unschedule(name));
+                    }
+                    Ok(None) => (),
+                    Err(e) => self
+                        .message
+                        .push_str(&format!(" Původní plán nelze ověřit. {e}")),
+                }
             }
             self.profile.id = id;
             if let Some(error) = failed {
@@ -4179,7 +4190,7 @@ impl Harbor {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(format!(
                             "{} • {} • {}",
-                            safe_text(&installed.description),
+                            installed.label(&self.settings),
                             safe_text(&installed.calendar),
                             match installed.active {
                                 Some(true) => "aktivní",
@@ -4653,10 +4664,7 @@ impl Harbor {
                 }
                 Ask::Unschedule(name) => (
                     "Odebrat plánovanou zálohu?",
-                    vec![format!(
-                        "Časovač {} se zastaví a jeho soubory se smažou; zálohy zůstanou.",
-                        safe_text(name)
-                    )],
+                    vec![schedule::removal_prompt(name, &self.settings)],
                     None,
                     "Odebrat",
                 ),

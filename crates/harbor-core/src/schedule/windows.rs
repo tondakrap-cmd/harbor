@@ -79,6 +79,47 @@ pub fn install(s: &Schedule, binary: &Path) -> Result<String> {
 pub fn try_list() -> Result<Vec<InstalledSchedule>> {
     powershell(TASKS, json!({"op":"list"}))
 }
+/// Only offer a task owned by this user and tied to the exact old profile.
+pub fn previous_task(id: &str) -> Result<Option<String>> {
+    let name = task_name(id);
+    Ok(try_list()?
+        .into_iter()
+        .find(|t| t.name == name)
+        .map(|t| t.name))
+}
+
+fn missing_profile(name: &str, settings: &Settings) -> bool {
+    !settings.profiles.iter().any(|p| task_name(&p.id) == name)
+}
+
+impl InstalledSchedule {
+    pub fn label(&self, settings: &Settings) -> String {
+        let state = match self.last_result {
+            0 => "poslední běh úspěšný (0)".to_owned(),
+            0x41303 => "zatím nespuštěno (0x41303)".to_owned(),
+            result => format!("poslední výsledek 0x{result:08X}"),
+        };
+        let orphan = if missing_profile(&self.name, settings) {
+            " • profil chybí"
+        } else {
+            ""
+        };
+        format!("{}{orphan} • {state}", safe_text(&self.description))
+    }
+}
+
+pub fn removal_prompt(name: &str, settings: &Settings) -> String {
+    let warning = if missing_profile(name, settings) {
+        "Původní profil už neexistuje. Tento plán by při dalším spuštění selhal. Pro nové přihlášení vytvořte nový plán. "
+    } else {
+        ""
+    };
+    format!(
+        "{warning}Odebrat úlohu {} z Plánovače? Zálohy zůstanou.",
+        safe_text(name)
+    )
+}
+
 pub fn remove(name: &str) -> Result<()> {
     if !name
         .strip_prefix("harbor-backup-")
@@ -104,16 +145,48 @@ mod tests {
         assert_eq!(task_name("id").len(), 46);
     }
     #[test]
+    fn task_results_and_login_changes_are_visible() {
+        let mut settings = Settings::default();
+        let mut profile = crate::Profile {
+            id: "original".into(),
+            name: "Prod".into(),
+            remember_password: true,
+            ..Default::default()
+        };
+        settings.profiles.push(profile.clone());
+        let mut task = InstalledSchedule {
+            name: task_name("original"),
+            description: "Prod".into(),
+            calendar: "02:17".into(),
+            active: Some(true),
+            last_result: 0x41303,
+        };
+        assert!(task.label(&settings).contains("zatím nespuštěno"));
+        assert!(!task.label(&settings).contains("profil chybí"));
+        profile.user = "changed".into();
+        let new_id = settings.upsert_profile(profile).unwrap();
+        assert_ne!(task.name, task_name(&new_id));
+        task.last_result = -1;
+        assert!(task.label(&settings).contains("profil chybí"));
+        assert!(task.label(&settings).contains("0xFFFFFFFF"));
+        assert!(removal_prompt(&task.name, &settings).contains("dalším spuštění selhal"));
+    }
+    #[test]
     #[ignore = "Registers and removes one disposable non-elevated task for the current user"]
     fn windows_task_roundtrip() {
-        let name = task_name(&crate::new_profile_id());
+        let id = crate::new_profile_id();
+        let name = task_name(&id);
         let data = json!({"op":"install","name":name,"time":"02:17","binary":current_binary().unwrap(),"arguments":"--version","description":"Harbor – zkouška"});
         powershell::<bool>(TASKS, data.clone()).unwrap();
         let updated = powershell::<bool>(TASKS, data);
         let all = try_list();
+        let previous = previous_task(&id);
         remove(&name).unwrap();
+        assert_eq!(previous.unwrap(), Some(name.clone()));
+        assert!(previous_task(&id).unwrap().is_none());
         updated.unwrap();
         assert!(all.unwrap().iter().any(|s| s.name == name
+            && s.last_result == 0x41303
             && s.calendar == "02:17"
             && s.description == "Harbor – zkouška"));
         assert!(!try_list().unwrap().iter().any(|s| s.name == name));

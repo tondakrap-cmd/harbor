@@ -6,17 +6,34 @@
 
 | Prostředí | Ověření | Hranice ověření |
 | --- | --- | --- |
-| Windows x64, Rust 1.88.0 MSVC | 186 úspěšných testů, žádný neúspěšný, 13 standardně vynechaných. Formátování, Clippy, spuštění desktopu v demu a kontrola tabulky spojení v okně 1280 × 800. | Ověření jednoho počítače a jeho uživatelského prostředí. |
+| Windows x64, Rust 1.88.0 MSVC | 190 úspěšných testů, žádný neúspěšný, 13 standardně vynechaných. Formátování, Clippy, spuštění desktopu v demu a kontrola tabulky spojení v okně 1280 × 800. | Ověření jednoho počítače a jeho uživatelského prostředí. |
 | Windows, volitelné testy | Vytvoření, úprava, výpis a odstranění dočasné úlohy, uložení a odstranění testovacího pověření. Stav běžící služby, místo na disku, dotaz do protokolu událostí. Zápis a záloha konfigurace v dočasném adresáři. | Testy nezastavují ani nerestartují službu na počítači. Oprávnění k ovládání konkrétní služby závisí na instalaci. |
 | MariaDB 11.4.5, Windows | V izolované databázi nejdřív 1 klient, poté 2 klienti stejného účtu z 127.0.0.1 a ::1. Počty sedí a pokus ukončit monitor vlastní akcí je odmítnut. Šifrovaná záloha, ověření a obnova čtyř řádků včetně generovaných sloupců. | Test přes TCP bez TLS na místních rozhraních. Lze opakovat volbou --monitor podle návodu pro Windows. |
 | Windows Installer | Kontrola identity a verze v databázi MSI, porovnání zabalených souborů s originály, vytvoření administrativního obrazu a spuštění obou klientů s --version. | Bez registrace produktu v profilu, bez interaktivního upgradu a bez podpisu vydavatele. WiX dark při dekompilaci hlásí DARK1059 u standardních událostí dialogů, získané soubory odpovídají originálům. |
-| Ubuntu 24.04 ve WSL | 192 úspěšných testů, žádný neúspěšný, 17 standardně vynechaných. Clippy, PTY, znovupoužití procesu, zkrácený test časového limitu a odmítnutí nepovolených zpráv. | Zkrácený test nečeká hodinu. |
-| AlmaLinux 9.9 x86_64 | V izolovaném uživatelském jmenném prostoru sestaveny a nainstalovány oba RPM. Kontrola SHA-256, rpm -V, verze aplikací. V jednom pomocném procesu na klienta a režim se ověřilo čtení logu a konfigurace, zápis do dočasného adresáře a opakované čtení. Režim jen pro čtení zápis odmítl. | Pomocný proces spuštěn přímo uvnitř izolovaného prostředí. Bez systémového dialogu polkit, živého systemd a ověření pravidel SELinux na cílovém počítači. |
+| Ubuntu 24.04 ve WSL | 196 úspěšných testů, žádný neúspěšný, 17 standardně vynechaných. Clippy, PTY, znovupoužití procesu, zkrácený test časového limitu a odmítnutí nepovolených zpráv. | Zkrácený test nečeká hodinu. |
+| AlmaLinux 9.9 x86_64, před opravami z review | V izolovaném uživatelském jmenném prostoru sestaveny a nainstalovány oba RPM. Kontrola SHA-256, rpm -V, verze aplikací. V jednom pomocném procesu na klienta a režim se ověřilo čtení logu a konfigurace, zápis do dočasného adresáře a opakované čtení. Režim jen pro čtení zápis odmítl. | Pomocný proces spuštěn přímo uvnitř izolovaného prostředí. Bez systémového dialogu polkit, živého systemd a ověření pravidel SELinux na cílovém počítači. |
+
+### Ověření po [review PR 10](https://github.com/tondakrap-cmd/harbor/pull/10#issuecomment-8133064918)
+
+- Ve WSL druhý proces stejného uživatele dokázal otevřít původní zkušební rouru.
+  Po opravě stejný test otevření odmítl a oprávněný klient pokračoval ve stejné relaci.
+  Oba sestavené programy v izolovaném uživatelském prostoru odmítly spuštění
+  pomocníka přes roury. Přes socket prošlo opakované čtení, kontrola zákazu
+  zápisu v režimu jen pro čtení i ukončení po odpojení.
+- Testy pokrývají čtení konfigurace bez ověření, odmítnutí voleb pro načítání
+  knihoven, spuštění zkušebního validátoru pod nenulovým UID a zachycení chyby
+  při zrušení ověření. Skutečný dialog polkit a přechod z účtu root při kontrole
+  s místní binárkou MariaDB zbývá ověřit na cílové stanici.
+- Windows PowerShell se simulovanou službou ověřil pomalé zastavení při restartu,
+  vypršení limitu i odmítnutí oprávnění. Samostatný proces uklidil kopii MSI po
+  skončení simulovaného instalátoru. Skutečný Plánovač úloh vrátil výsledek
+  zkušební úlohy, kterou test dohledal podle původního ID a následně odstranil.
 
 ### Kontrola přihlášení na pracovní stanici AlmaLinuxu
 
-U místního profilu vyberte pkexec a uložte ho. Po připojení otevřete stránku služby,
-potvrďte systémovou výzvu a opakovaně obnovte čtení logu a konfigurace.
+U místního profilu vyberte pkexec a uložte ho. Po připojení otevřete **Proměnné**.
+Pokud `zz-harbor.cnf` chybí nebo je čitelný, nečekejte výzvu k ověření.
+Otevřete protokol služby, potvrďte systémovou výzvu a opakovaně obnovte čtení logu.
 Při použití stejného připojení nemá každé obnovení žádat další potvrzení.
 Odpojte se nebo nechte správcovskou relaci 60 minut nečinnou.
 Další požadavek vyžaduje nové ověření podle pravidel stanice.

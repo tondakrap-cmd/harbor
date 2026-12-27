@@ -17,6 +17,7 @@ if ($r.op -eq 'list') {
                 description=$d.RegistrationInfo.Description
                 calendar=([string]$d.Triggers.Item(1).StartBoundary).Substring(11,5)
                 active=[bool]$task.Enabled
+                last_result=[int]$task.LastTaskResult
             }
         }
     })

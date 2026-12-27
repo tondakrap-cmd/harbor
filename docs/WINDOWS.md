@@ -57,7 +57,7 @@ Při použití `--password-file`, `HARBOR_PASSWORD_FILE` nebo `--encrypt-passwor
 
 V **Připojení → Přístup k serveru** zvolte **lokálně** a vyplňte krátký název služby z Windows, obvykle `MariaDB`. V TUI zvolte `LOCAL` a `NONE`. Nastavení uložte a znovu se připojte. SQL používá TCP. Přístup k hostiteli je samostatný. Pro Linux můžete vybrat SSH s klíčem nebo agentem.
 
-Na stránce **Služba a logy** uvidíte stav, PID, disk, události aplikací nebo soubor chyb. Harbor umí službu spustit, zastavit a restartovat pod aktuálním účtem. Při odmítnutí přístupu požádejte správce o oprávnění k dané službě. [Přístupová práva služeb Windows](https://learn.microsoft.com/en-us/windows/win32/services/service-security-and-access-rights)
+Na stránce **Služba a logy** uvidíte stav, PID, disk, události aplikací nebo soubor chyb. Harbor umí službu spustit, zastavit a restartovat pod aktuálním účtem. Při restartu počká Harbor na dokončení zastavování ve stavu `StopPending` až 15 minut. Po vypršení limitu zobrazí aktuální stav. Pokud se služba zastaví později, spusťte ji ručně. Při odmítnutí přístupu požádejte správce o oprávnění k dané službě. [Přístupová práva služeb Windows](https://learn.microsoft.com/en-us/windows/win32/services/service-security-and-access-rights)
 
 Pro trvalé volby použijte zvláštní adresář, který už MariaDB zahrnuje přes `!includedir` v `my.ini`. Zadejte cestu do profilu. Harbor spravuje pouze `zz-harbor.cnf`, zálohuje předchozí verzi a provádí kontrolu formátu voleb. V systému Windows neprovádí ověření voleb spuštěním serverového programu. Před restartem ověřte, že služba soubor přečte a že volby vaše verze MariaDB podporuje. Pro protokoly použijte absolutní místní cesty s příponou .log, .err nebo .slow.
 
@@ -68,11 +68,13 @@ Pro trvalé volby použijte zvláštní adresář, který už MariaDB zahrnuje p
 3. Zkontrolujte náhled a potvrďte plán. Jeden denní plán na profil lze stejným postupem změnit a z klienta odebrat. Úloha má v názvu identifikátor profilu odvozený otiskem. Přístupové heslo se nepředává argumentem. Při změně uloženého cíle zastaví zálohu kontrola otisku připojení. Plán po změně obnovte.
 4. Plánovač používá běžná práva přihlášeného uživatele. Při odhlášení nelze garantovat zálohu v určenou hodinu. Zkontrolujte historii v Plánovači a ověřte archiv. [Microsoft o kontextu spuštění úloh](https://learn.microsoft.com/en-us/windows/win32/taskschd/security-contexts-for-running-tasks)
 
+Při změně přihlášení u profilu s uloženým heslem dostane profil nový identifikátor. Harbor nabídne odebrání původní úlohy. Zálohy zůstanou uložené. Pro změněný profil vytvořte nový plán. Pokud starou úlohu ponecháte, v seznamu ji poznáte podle označení **profil chybí**. U každé úlohy se zobrazuje i poslední výsledek z Plánovače (`LastTaskResult`).
+
 Správa služby a plánovače vyžaduje Windows PowerShell 5.1 a dostupnost příslušných služeb. Před přemístěním přenosné verze nebo odinstalací odeberte plány odkazující na dosavadní cestu.
 
 ## Aktualizace a odebrání
 
-V Nastavení zkontrolujte vydání. Pro instalaci vyžaduje Harbor odpovídající MSI a `SHA256SUMS` ze stejného vydání na GitHubu. Po potvrzení ověří kontrolní součet, název, verzi a identifikátor produktu a otevře Windows Installer. Zavřete oba klienty a dokončete průvodce. MSI instaluje oba klienty, včetně případu, kdy kontrolu zahájíte z přenosné kopie. Původní přenosné soubory zůstávají na místě. Přenosnou kopii aktualizujete rozbalením nového ZIPu.
+V Nastavení zkontrolujte vydání. Pro instalaci vyžaduje Harbor odpovídající MSI a `SHA256SUMS` ze stejného vydání na GitHubu. Po potvrzení ověří kontrolní součet, název, verzi a identifikátor produktu a otevře Windows Installer. Zavřete oba klienty a dokončete průvodce. Samostatný proces počká na konec průvodce a odstraní dočasnou kopii MSI i po ukončení klienta. MSI instaluje oba klienty, včetně případu, kdy kontrolu zahájíte z přenosné kopie. Původní přenosné soubory zůstávají na místě. Přenosnou kopii aktualizujete rozbalením nového ZIPu.
 
 Instalaci MSI odeberete přes Nastavení Windows → Aplikace. Profily, pověření a uživatelské zálohy zůstávají zachovány.
 

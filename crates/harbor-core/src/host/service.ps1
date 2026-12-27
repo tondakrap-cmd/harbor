@@ -28,13 +28,41 @@ if ($r.op -eq 'status') {
     }
     return @{description=$svc.DisplayName; state=[string]$svc.Status; pid=[long]$info.ProcessId; enabled=[string]$svc.StartType; since=$since}
 }
-$timeout = [TimeSpan]::FromSeconds(60)
-if (($r.op -in 'stop','restart') -and $svc.Status -ne 'Stopped') {
-    $svc.Stop()
-    $svc.WaitForStatus('Stopped',$timeout)
+function Wait-HarborService($target) {
+    for ($minute = 1; ; $minute++) {
+        try {
+            $svc.WaitForStatus($target, [TimeSpan]::FromMinutes(1))
+            return
+        } catch {
+            if ($_.Exception.GetBaseException() -isnot [System.ServiceProcess.TimeoutException]) { throw }
+            $svc.Refresh()
+            if ($svc.Status -eq $target) { return }
+            # A large buffer pool can keep MariaDB flushing well past a minute.
+            if ($r.op -eq 'restart' -and $target -eq 'Stopped' -and
+                $svc.Status -eq 'StopPending' -and $minute -lt 15) { continue }
+            $message = "Vypršel čas čekání na stav $target služby $($r.name). Aktuální stav je $($svc.Status)."
+            if ($r.op -eq 'restart' -and $target -eq 'Stopped') {
+                $message += ' Po zastavení službu spusťte ručně.'
+            }
+            throw $message
+        }
+    }
 }
-if (($r.op -in 'start','restart') -and $svc.Status -ne 'Running') {
-    $svc.Start()
-    $svc.WaitForStatus('Running',$timeout)
+try {
+    if (($r.op -in 'stop','restart') -and $svc.Status -ne 'Stopped') {
+        if ($svc.Status -ne 'StopPending') { $svc.Stop() }
+        Wait-HarborService 'Stopped'
+    }
+    if (($r.op -in 'start','restart') -and $svc.Status -ne 'Running') {
+        if ($svc.Status -ne 'StartPending') { $svc.Start() }
+        Wait-HarborService 'Running'
+    }
+} catch {
+    $cause = $_.Exception.GetBaseException()
+    if ($cause -is [UnauthorizedAccessException] -or
+        ($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq 5)) {
+        throw "Ověřte oprávnění k ovládání služby $($r.name). $($cause.Message)"
+    }
+    throw
 }
 return $true

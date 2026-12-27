@@ -458,17 +458,7 @@ impl PackageInstaller for SystemInstaller {
             &format!("harbor-{version}-windows-x64.msi"),
             &fs::read(path).map_err(|e| Error::File(e.to_string()))?,
         )?;
-        let mut child = std::process::Command::new(crate::win::system_dir()?.join("msiexec.exe"))
-            .arg("/i")
-            .arg(copy.package())
-            .arg("/norestart")
-            .spawn()
-            .map_err(|e| Error::Job(format!("Windows Installer: {e}")))?;
-        thread::spawn(move || {
-            let _ = child.wait();
-            drop(copy);
-        });
-        Ok(())
+        launch_msi(copy, include_str!("install-msi.ps1"))
     }
     #[cfg(unix)]
     fn install(
@@ -482,6 +472,82 @@ impl PackageInstaller for SystemInstaller {
         install_package(kind, path)?;
         verify_installed_version(product, expected_version)
     }
+}
+
+/// The UI may exit as soon as the wizard opens. A separate process keeps
+/// ownership of this exact private copy until Windows Installer exits.
+#[cfg(windows)]
+fn launch_msi(mut copy: StagedPackage, script: &str) -> Result<()> {
+    use std::{
+        io::BufRead,
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+    };
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let fail = |e| Error::Job(format!("Windows Installer: {e}"));
+    let mut helper =
+        Command::new(crate::win::system_dir()?.join(r"WindowsPowerShell\v1.0\powershell.exe"))
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                script,
+            ])
+            .env("HARBOR_STAGED_MSI", copy.package())
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(fail)?;
+    let mut ack = String::new();
+    std::io::BufReader::new(helper.stdout.take().expect("piped"))
+        .read_line(&mut ack)
+        .map_err(fail)?;
+    if ack.trim() != "started" {
+        return Err(Error::Job(format!(
+            "Windows Installer se nespustil. {}",
+            safe_text(ack.trim())
+        )));
+    }
+    copy.handed_off = true;
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_msi_handoff_cleans_after_exit_and_on_launch_failure() {
+    // Replace only the installer launch. Run the same independent cleanup
+    // process and let the Rust owner go away before the simulated wizard exits.
+    const SCRIPT: &str = include_str!("install-msi.ps1");
+    let start = "$wizard = [Diagnostics.Process]::Start($info)";
+    assert!(SCRIPT.contains(start));
+    let stage = || stage_package("harbor-0.8.0-windows-x64.msi", b"fixture").unwrap();
+    let failed = stage();
+    let dir = failed.dir().to_owned();
+    assert!(launch_msi(failed, &SCRIPT.replace(start, "throw 'test failure'")).is_err());
+    assert!(!dir.exists());
+
+    let copy = stage();
+    let path = copy.package().to_owned();
+    let mock = SCRIPT.replace(
+        start,
+        r#"
+        $wizard = [pscustomobject]@{}
+        $wizard | Add-Member ScriptMethod WaitForExit { Start-Sleep -Milliseconds 750 }
+    "#,
+    );
+    launch_msi(copy, &mock).unwrap();
+    assert!(path.exists());
+    for _ in 0..100 {
+        if !path.parent().unwrap().exists() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!("MSI directory was not removed");
 }
 
 /// Check the Windows Installer database without running installer actions.
@@ -710,6 +776,8 @@ fn verify_installed_version(product: Product, expected_version: &str) -> Result<
 pub struct StagedPackage {
     dir: PathBuf,
     path: PathBuf,
+    #[cfg(windows)]
+    handed_off: bool,
 }
 impl StagedPackage {
     pub fn dir(&self) -> &Path {
@@ -719,6 +787,10 @@ impl StagedPackage {
         &self.path
     }
     fn cleanup(&self) {
+        #[cfg(windows)]
+        if self.handed_off {
+            return;
+        }
         let _ = fs::remove_file(&self.path);
         let _ = fs::remove_dir(&self.dir);
     }
@@ -754,7 +826,12 @@ pub fn stage_package_in(parent: &Path, name: &str, bytes: &[u8]) -> Result<Stage
         let _ = fs::remove_dir(&dir);
         Error::File(format!("nelze nastavit práva {}: {e}", path.display()))
     })?;
-    Ok(StagedPackage { dir, path })
+    Ok(StagedPackage {
+        dir,
+        path,
+        #[cfg(windows)]
+        handed_off: false,
+    })
 }
 
 /// Create `path` exclusively with mode 0700. An existing file or directory is rejected.

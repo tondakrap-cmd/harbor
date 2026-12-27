@@ -27,6 +27,21 @@ pub struct InstalledSchedule {
     pub calendar: String,
     /// `systemctl --user is-active` of the timer; None when it cannot be asked.
     pub active: Option<bool>,
+    #[cfg(windows)]
+    pub last_result: i32,
+}
+#[cfg(unix)]
+impl InstalledSchedule {
+    pub fn label(&self, _: &Settings) -> String {
+        safe_text(&self.description)
+    }
+}
+#[cfg(unix)]
+pub fn removal_prompt(name: &str, _: &Settings) -> String {
+    format!(
+        "Odebrat plán {}? Časovač se zastaví a zálohy zůstanou.",
+        safe_text(name)
+    )
 }
 pub fn current_binary() -> Result<PathBuf> {
     std::env::current_exe().map_err(|e| Error::File(format!("cesta k programu: {e}")))

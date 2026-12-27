@@ -1981,10 +1981,7 @@ impl App {
                 }
             }
             Pending::Unschedule(name) => {
-                lines.push(format!(
-                    "Odebrat plán {}? Časovač se zastaví, zálohy zůstanou.",
-                    safe_text(name)
-                ));
+                lines.push(schedule::removal_prompt(name, &self.settings));
             }
             Pending::Service(action, unit) => {
                 lines.push(format!(
@@ -2629,7 +2626,7 @@ impl App {
             lines.push(format!(
                 "Plán {} • {} • {} • {} • {}",
                 index + 1,
-                safe_text(&installed.description),
+                installed.label(&self.settings),
                 safe_text(&installed.name),
                 safe_text(&installed.calendar),
                 match installed.active {
@@ -4651,6 +4648,18 @@ impl App {
                         )),
                         None if changed_login => self.say("Přihlášení se změnilo. Zadejte nové heslo a zkontrolujte plány záloh. Původní heslo lze odstranit přes F10."),
                         None => self.say("Profil uložen. Heslo není součástí konfigurace."),
+                    }
+                    #[cfg(windows)]
+                    if changed_login {
+                        match schedule::previous_task(&previous) {
+                            Ok(Some(name)) => {
+                                self.confirm = Some(Confirmation::new(Pending::Unschedule(name)))
+                            }
+                            Ok(None) => (),
+                            Err(e) => {
+                                self.say(format!("Profil uložen. Původní plán nelze ověřit. {e}"))
+                            }
+                        }
                     }
                     return Ok(Outcome::Keep);
                 }

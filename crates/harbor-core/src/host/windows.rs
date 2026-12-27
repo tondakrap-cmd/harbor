@@ -69,9 +69,7 @@ pub(super) fn status(name: &str, datadir: &str) -> Result<ServiceStatus> {
     })
 }
 pub(super) fn control(name: &str, action: ServiceAction) -> Result<String> {
-    powershell::<bool>(SCRIPT, json!({"name":name,"op":action.verb()})).map_err(|e| {
-        Error::Unsupported(format!("{e} Ověřte oprávnění k ovládání služby {name}."))
-    })?;
+    powershell::<bool>(SCRIPT, json!({"name":name,"op":action.verb()}))?;
     Ok(format!("Služba {name}: {} provedeno.", action.label()))
 }
 fn file_error(e: std::io::Error) -> Error {
@@ -187,4 +185,66 @@ pub(super) fn write(
         return Err(file_error(e));
     }
     config(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Simulate each minute instantly. Never touch the Windows service manager.
+    const SIMULATED: &str = concat!(
+        r#"
+Add-Type -AssemblyName System.ServiceProcess
+function Get-Service {
+    $mock = [pscustomobject]@{Status=$r.state; waits=0}
+    $mock | Add-Member ScriptMethod Stop {
+        if ($r.denied) { throw [UnauthorizedAccessException]::new() }
+        if ($this.Status -ne 'Running') { throw 'duplicate stop' }
+        $this.Status = 'StopPending'
+    }
+    $mock | Add-Member ScriptMethod Start {
+        if ($this.Status -ne 'Stopped') { throw 'premature start' }
+        $this.Status = 'StartPending'
+    }
+    $mock | Add-Member ScriptMethod Refresh {}
+    $mock | Add-Member ScriptMethod WaitForStatus {
+        param($target, $timeout)
+        if ($target -eq 'Stopped' -and ++$this.waits -le $r.slow) {
+            throw [System.ServiceProcess.TimeoutException]::new()
+        }
+        if ($target -eq 'Running' -and $this.Status -ne 'StartPending') { throw 'missing start' }
+        $this.Status = $target
+    }
+    $script:observed = $mock
+    return $mock
+}
+$result = & {
+"#,
+        include_str!("service.ps1"),
+        r#"
+}
+return ($result -and $script:observed.Status -eq 'Running' -and $script:observed.waits -gt $r.slow)
+"#
+    );
+
+    #[test]
+    fn windows_service_restart_waits_for_stop_and_reports_real_cause() {
+        let run = |state: &str, slow: u32, denied: bool| {
+            powershell::<bool>(
+                SIMULATED,
+                json!({"op":"restart","name":"Mock","state":state,"slow":slow,"denied":denied}),
+            )
+        };
+        assert!(run("Running", 2, false).unwrap());
+        assert!(run("StopPending", 1, false).unwrap());
+        let error = run("Running", 15, false).unwrap_err().to_string();
+        assert!(
+            error.contains("StopPending")
+                && error.contains("ručně")
+                && !error.contains("oprávnění"),
+            "{error}"
+        );
+        let denied = run("Running", 0, true).unwrap_err().to_string();
+        assert!(denied.contains("oprávnění"), "{denied}");
+    }
 }
