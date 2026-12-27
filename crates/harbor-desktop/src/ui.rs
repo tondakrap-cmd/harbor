@@ -4278,15 +4278,13 @@ impl Harbor {
                         {
                             self.updates.start_check();
                         }
-                        let can_offer = self
-                            .updates
-                            .offer()
-                            .is_some_and(UpdateOffer::can_install);
+                        let can_offer = !self.updates.busy
+                            && self
+                                .updates
+                                .offer()
+                                .is_some_and(UpdateOffer::can_install);
                         if ui
-                            .add_enabled(
-                                can_offer && !self.updates.busy,
-                                egui::Button::new("Aktualizovat…"),
-                            )
+                            .add_enabled(can_offer, egui::Button::new("Aktualizovat…"))
                             .clicked()
                         {
                             if let Some(offer) = self.updates.offer().cloned() {
@@ -4738,8 +4736,8 @@ impl Harbor {
                             self.ask = None;
                             self.schedules = schedule::list();
                         }
-                        Ask::Update(_) => {
-                            if self.updates.start_install() {
+                        Ask::Update(offer) => {
+                            if self.updates.start_install_confirmed(&offer) {
                                 self.ask = None;
                             } else {
                                 self.message = self.updates.message.clone();

@@ -1566,21 +1566,29 @@ fn comparison_lists_differences_and_exports_csv() {
 #[test]
 fn settings_show_running_version_and_update_needs_confirmation() {
     let mut app = demo();
-    app.updates = UpdateSession::with_lookup(
+    app.updates = UpdateSession::with_lookup_kind(
         Product::Tui,
         std::sync::Arc::new(StaticReleaseLookup {
             latest: Some(Release {
                 tag: "v9.9.9".into(),
                 version: "9.9.9".into(),
                 draft: false,
-                assets: vec![ReleaseAsset {
-                    name: "harbor-tui_9.9.9-1_amd64.deb".into(),
-                    url: "https://github.com/tondakrap-cmd/harbor/releases/download/v9.9.9/harbor-tui_9.9.9-1_amd64.deb".into(),
-                    size: 4,
-                }],
+                assets: vec![
+                    ReleaseAsset {
+                        name: "harbor-tui_9.9.9-1_amd64.deb".into(),
+                        url: "https://github.com/tondakrap-cmd/harbor/releases/download/v9.9.9/harbor-tui_9.9.9-1_amd64.deb".into(),
+                        size: 4,
+                    },
+                    ReleaseAsset {
+                        name: "harbor-tui-9.9.9-1.el9.x86_64.rpm".into(),
+                        url: "https://github.com/tondakrap-cmd/harbor/releases/download/v9.9.9/harbor-tui-9.9.9-1.el9.x86_64.rpm".into(),
+                        size: 4,
+                    },
+                ],
             }),
             ..Default::default()
         }),
+        Some(PackageKind::Deb),
     );
     app.run(Action::Page(SETTINGS));
     let screen = render(&app, 120, 35);
@@ -1599,4 +1607,197 @@ fn settings_show_running_version_and_update_needs_confirmation() {
     key(&mut app, K::Enter);
     assert!(app.confirm.is_none());
     assert!(!app.updates.busy, "default confirmation is cancel");
+}
+
+fn wait_updates(app: &mut App) {
+    let start = std::time::Instant::now();
+    while app.updates.busy && start.elapsed() < std::time::Duration::from_secs(2) {
+        app.tick();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    app.tick();
+}
+
+fn tui_release(version: &str) -> Release {
+    Release {
+        tag: format!("v{version}"),
+        version: version.into(),
+        draft: false,
+        assets: vec![
+            ReleaseAsset {
+                name: format!("harbor-tui_{version}-1_amd64.deb"),
+                url: format!(
+                    "https://github.com/tondakrap-cmd/harbor/releases/download/v{version}/harbor-tui_{version}-1_amd64.deb"
+                ),
+                size: 4,
+            },
+            ReleaseAsset {
+                name: format!("harbor-tui-{version}-1.el9.x86_64.rpm"),
+                url: format!(
+                    "https://github.com/tondakrap-cmd/harbor/releases/download/v{version}/harbor-tui-{version}-1.el9.x86_64.rpm"
+                ),
+                size: 4,
+            },
+        ],
+    }
+}
+
+#[test]
+fn update_confirmation_works_for_deb_and_rpm_and_stays_closed_without_a_package() {
+    for kind in [PackageKind::Deb, PackageKind::Rpm] {
+        let mut app = demo();
+        app.updates = UpdateSession::with_lookup_kind(
+            Product::Tui,
+            std::sync::Arc::new(StaticReleaseLookup {
+                latest: Some(tui_release("9.9.9")),
+                ..Default::default()
+            }),
+            Some(kind),
+        );
+        app.run(Action::CheckUpdate);
+        wait_updates(&mut app);
+        assert!(
+            app.updates.offer().is_some_and(UpdateOffer::can_install),
+            "{}",
+            app.updates.message
+        );
+        app.run(Action::InstallUpdate);
+        assert!(app.confirm.is_some(), "{kind:?}");
+        key(&mut app, K::Esc);
+    }
+
+    let mut app = demo();
+    app.updates = UpdateSession::with_lookup_kind(
+        Product::Tui,
+        std::sync::Arc::new(StaticReleaseLookup {
+            latest: Some(Release {
+                tag: "v9.9.9".into(),
+                version: "9.9.9".into(),
+                draft: false,
+                assets: vec![],
+            }),
+            ..Default::default()
+        }),
+        Some(PackageKind::Rpm),
+    );
+    app.run(Action::CheckUpdate);
+    wait_updates(&mut app);
+    assert!(app.updates.offer().is_some());
+    app.run(Action::InstallUpdate);
+    assert!(app.confirm.is_none());
+    assert!(app.status_line().contains("není k dispozici balíček"));
+}
+
+#[test]
+fn update_check_from_another_page_reports_the_error() {
+    let mut app = demo();
+    app.page = SERVER;
+    app.updates = UpdateSession::with_lookup_kind(
+        Product::Tui,
+        std::sync::Arc::new(StaticReleaseLookup {
+            error: Some("GitHub neodpovídá".into()),
+            ..Default::default()
+        }),
+        Some(PackageKind::Deb),
+    );
+    app.run(Action::CheckUpdate);
+    wait_updates(&mut app);
+    assert!(
+        app.status_line().contains("Kontrola vydání selhala"),
+        "{}",
+        app.status_line()
+    );
+}
+
+struct DelayedLookup {
+    inner: StaticReleaseLookup,
+    delay: std::time::Duration,
+}
+impl ReleaseLookup for DelayedLookup {
+    fn latest_non_draft(&self) -> harbor_core::Result<Option<Release>> {
+        std::thread::sleep(self.delay);
+        self.inner.latest_non_draft()
+    }
+    fn download(&self, url: &str, limit: usize) -> harbor_core::Result<Vec<u8>> {
+        self.inner.download(url, limit)
+    }
+}
+
+#[test]
+fn install_dialog_stays_closed_while_a_new_check_is_running() {
+    let mut app = demo();
+    app.updates = UpdateSession::with_lookup_kind(
+        Product::Tui,
+        std::sync::Arc::new(StaticReleaseLookup {
+            latest: Some(tui_release("9.9.9")),
+            ..Default::default()
+        }),
+        Some(PackageKind::Deb),
+    );
+    app.run(Action::CheckUpdate);
+    wait_updates(&mut app);
+    let first = app.updates.offer().cloned().unwrap();
+    app.updates = UpdateSession::with_lookup_kind(
+        Product::Tui,
+        std::sync::Arc::new(DelayedLookup {
+            inner: StaticReleaseLookup {
+                latest: Some(tui_release("9.9.10")),
+                ..Default::default()
+            },
+            delay: std::time::Duration::from_millis(200),
+        }),
+        Some(PackageKind::Deb),
+    );
+    app.updates.start_check();
+    app.run(Action::InstallUpdate);
+    assert!(app.confirm.is_none());
+    wait_updates(&mut app);
+    assert_eq!(
+        app.updates.offer().map(|offer| offer.latest.as_str()),
+        Some("9.9.10")
+    );
+    assert!(!app.updates.start_install_confirmed(&first));
+}
+
+struct SlowInstaller;
+impl PackageInstaller for SlowInstaller {
+    fn install(
+        &self,
+        _product: Product,
+        _kind: PackageKind,
+        _path: &std::path::Path,
+        _expected_version: &str,
+    ) -> harbor_core::Result<()> {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        Ok(())
+    }
+}
+
+#[test]
+fn quit_waits_for_a_confirmed_update_install() {
+    let mut app = demo();
+    let bytes = b"pkg!";
+    let release = tui_release("9.9.9");
+    let deb = release.assets[0].clone();
+    app.updates = UpdateSession::with_parts(
+        Product::Tui,
+        std::sync::Arc::new(StaticReleaseLookup {
+            latest: Some(release),
+            downloads: vec![(deb.url, bytes.to_vec())],
+            ..Default::default()
+        }),
+        Some(PackageKind::Deb),
+        std::sync::Arc::new(SlowInstaller),
+    );
+    app.run(Action::CheckUpdate);
+    wait_updates(&mut app);
+    let offer = app.updates.offer().cloned().unwrap();
+    assert!(app.updates.start_install_confirmed(&offer));
+    app.run(Action::Quit);
+    assert!(!app.quit);
+    assert!(app.status_line().contains("Instalace aktualizace"));
+    app.finish_jobs();
+    assert!(!app.updates.installing());
+    app.run(Action::Quit);
+    assert!(app.quit);
 }

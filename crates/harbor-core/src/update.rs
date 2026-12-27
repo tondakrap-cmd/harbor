@@ -311,22 +311,56 @@ pub fn matching_package(
     product: Product,
     kind: PackageKind,
 ) -> Option<&ReleaseAsset> {
-    release.assets.iter().find(|asset| {
-        asset.name.ends_with(kind.extension())
-            && package_matches_product(&asset.name, product, kind)
-    })
+    select_package(release, product, kind).ok().flatten()
 }
 
-fn package_matches_product(name: &str, product: Product, kind: PackageKind) -> bool {
-    match (product, kind) {
-        (Product::Desktop, PackageKind::Deb) => {
-            name.starts_with("harbor_") && !name.starts_with("harbor-tui")
+/// Pick exactly one package for this product, release version and architecture.
+pub fn select_package(
+    release: &Release,
+    product: Product,
+    kind: PackageKind,
+) -> Result<Option<&ReleaseAsset>> {
+    if !cfg!(target_arch = "x86_64") {
+        return Ok(None);
+    }
+    let matches: Vec<&ReleaseAsset> = release
+        .assets
+        .iter()
+        .filter(|asset| package_matches_release(&asset.name, product, kind, &release.version))
+        .collect();
+    match matches.as_slice() {
+        [] => Ok(None),
+        [one] => Ok(Some(*one)),
+        _ => Err(Error::Job("Výběr balíčku vydání není jednoznačný.".into())),
+    }
+}
+
+fn package_matches_release(name: &str, product: Product, kind: PackageKind, version: &str) -> bool {
+    if name.ends_with(".src.rpm") || name.contains('/') || name.contains('\\') {
+        return false;
+    }
+    let package = product.package_prefix();
+    match kind {
+        PackageKind::Deb => {
+            let prefix = format!("{package}_{version}-");
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                return false;
+            };
+            let Some(revision) = rest.strip_suffix("_amd64.deb") else {
+                return false;
+            };
+            !revision.is_empty() && revision.bytes().all(|b| b.is_ascii_digit())
         }
-        (Product::Tui, PackageKind::Deb) => name.starts_with("harbor-tui_"),
-        (Product::Desktop, PackageKind::Rpm) => {
-            name.starts_with("harbor-") && !name.starts_with("harbor-tui-")
+        PackageKind::Rpm => {
+            let prefix = format!("{package}-{version}-");
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                return false;
+            };
+            let Some(revision) = rest.strip_suffix(".el9.x86_64.rpm") else {
+                return false;
+            };
+            !revision.is_empty() && revision.bytes().all(|b| b.is_ascii_digit())
         }
-        (Product::Tui, PackageKind::Rpm) => name.starts_with("harbor-tui-"),
     }
 }
 
@@ -353,7 +387,10 @@ pub fn check_for_update(
     };
     match compare_versions(&release.version, running)? {
         std::cmp::Ordering::Greater => {
-            let package = kind.and_then(|kind| matching_package(&release, product, kind).cloned());
+            let package = match kind {
+                Some(kind) => select_package(&release, product, kind)?.cloned(),
+                None => None,
+            };
             let checksums = checksums_asset(&release);
             Ok(UpdateDecision::Newer(UpdateOffer {
                 running: running.into(),
@@ -372,8 +409,44 @@ pub fn check_for_update(
     }
 }
 
+/// Installs a staged package. Production uses the system package manager.
+pub trait PackageInstaller: Send + Sync {
+    fn install(
+        &self,
+        product: Product,
+        kind: PackageKind,
+        path: &Path,
+        expected_version: &str,
+    ) -> Result<()>;
+}
+
+/// Inspects metadata, runs apt-get/dnf and checks the installed version.
+#[derive(Clone, Debug, Default)]
+pub struct SystemInstaller;
+impl PackageInstaller for SystemInstaller {
+    fn install(
+        &self,
+        product: Product,
+        kind: PackageKind,
+        path: &Path,
+        expected_version: &str,
+    ) -> Result<()> {
+        inspect_package(kind, product, expected_version, path)?;
+        install_package(kind, path)?;
+        verify_installed_version(product, expected_version)
+    }
+}
+
 /// Download the matching package and install it. Call only after the user confirms.
 pub fn install_update(lookup: &dyn ReleaseLookup, offer: &UpdateOffer) -> Result<String> {
+    install_update_with(lookup, offer, &SystemInstaller)
+}
+
+pub fn install_update_with(
+    lookup: &dyn ReleaseLookup,
+    offer: &UpdateOffer,
+    installer: &dyn PackageInstaller,
+) -> Result<String> {
     let Some(package) = &offer.package else {
         return Err(Error::Job(
             "Pro tento systém není k dispozici balíček DEB ani RPM.".into(),
@@ -384,21 +457,144 @@ pub fn install_update(lookup: &dyn ReleaseLookup, offer: &UpdateOffer) -> Result
             "Pro tento systém není k dispozici balíček DEB ani RPM.".into(),
         ));
     };
+    if !package_matches_release(&package.name, offer.product, kind, &offer.latest) {
+        return Err(Error::Job(
+            "Vybraný balíček neodpovídá vydání ani cílové platformě.".into(),
+        ));
+    }
     if package.size > MAX_PACKAGE as u64 {
         return Err(Error::Job("Balíček vydání je příliš velký.".into()));
     }
     let bytes = lookup.download(&package.url, MAX_PACKAGE)?;
+    if package.size > 0 && bytes.len() as u64 != package.size {
+        return Err(Error::Job(format!(
+            "Stažený balíček {} má {} B, vydání uvádí {} B.",
+            safe_text(&package.name),
+            bytes.len(),
+            package.size
+        )));
+    }
     if let Some(checksums) = &offer.checksums {
         let sums = lookup.download(&checksums.url, MAX_JSON)?;
         verify_checksum(&package.name, &bytes, &sums)?;
     }
     let staged = stage_package(&package.name, &bytes)?;
-    let installed = install_package(kind, staged.package());
+    let installed = installer.install(offer.product, kind, staged.package(), &offer.latest);
     staged.cleanup();
-    installed?;
+    installed.map_err(|error| {
+        Error::Job(format!(
+            "{error} Zkuste aktualizaci znovu, nebo stáhněte balíček z https://github.com/tondakrap-cmd/harbor/releases/tag/{}.",
+            safe_text(&offer.tag)
+        ))
+    })?;
     Ok(format!(
         "Harbor {} je nainstalován. Ukončete aplikaci a spusťte ji znovu.",
         offer.latest
+    ))
+}
+
+fn inspect_package(
+    kind: PackageKind,
+    product: Product,
+    expected_version: &str,
+    path: &Path,
+) -> Result<()> {
+    let expected_name = product.package_prefix();
+    match kind {
+        PackageKind::Deb => {
+            let output = Command::new("dpkg-deb")
+                .args(["--field"])
+                .arg(path)
+                .args(["Package", "Version", "Architecture"])
+                .env("LC_ALL", "C.UTF-8")
+                .output()
+                .map_err(|e| Error::Unsupported(format!("nelze spustit dpkg-deb: {e}")))?;
+            if !output.status.success() {
+                return Err(Error::Job("Stažený soubor není platný balíček DEB.".into()));
+            }
+            let text = String::from_utf8_lossy(&output.stdout);
+            let field = |key: &str| {
+                text.lines().find_map(|line| {
+                    line.strip_prefix(key)
+                        .map(|value| value.trim_start_matches(':').trim().to_string())
+                })
+            };
+            let name = field("Package").unwrap_or_default();
+            let version = field("Version").unwrap_or_default();
+            let arch = field("Architecture").unwrap_or_default();
+            if name != expected_name
+                || arch != "amd64"
+                || !(version == expected_version
+                    || version.starts_with(&format!("{expected_version}-")))
+            {
+                return Err(Error::Job(
+                    "Metadata balíčku DEB neodpovídají vydání ani cílové platformě.".into(),
+                ));
+            }
+        }
+        PackageKind::Rpm => {
+            let output = Command::new("rpm")
+                .args(["-qp", "--qf", "%{NAME} %{VERSION} %{ARCH}"])
+                .arg(path)
+                .env("LC_ALL", "C.UTF-8")
+                .output()
+                .map_err(|e| Error::Unsupported(format!("nelze spustit rpm: {e}")))?;
+            if !output.status.success() {
+                return Err(Error::Job(
+                    "Stažený soubor není platný binární balíček RPM.".into(),
+                ));
+            }
+            let text = String::from_utf8_lossy(&output.stdout);
+            let mut parts = text.split_whitespace();
+            let name = parts.next().unwrap_or("");
+            let version = parts.next().unwrap_or("");
+            let arch = parts.next().unwrap_or("");
+            if name != expected_name || version != expected_version || arch != "x86_64" {
+                return Err(Error::Job(
+                    "Metadata balíčku RPM neodpovídají vydání ani cílové platformě.".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_installed_version(product: Product, expected_version: &str) -> Result<()> {
+    let package = product.package_prefix();
+    let deb = Command::new("dpkg-query")
+        .args(["-W", "-f=${Version}", package])
+        .env("LC_ALL", "C.UTF-8")
+        .output();
+    if let Ok(output) = deb {
+        if output.status.success() {
+            let version = String::from_utf8_lossy(&output.stdout);
+            if version == expected_version || version.starts_with(&format!("{expected_version}-")) {
+                return Ok(());
+            }
+            return Err(Error::Job(format!(
+                "Po instalaci hlásí systém verzi {} místo {expected_version}.",
+                safe_text(version.trim())
+            )));
+        }
+    }
+    let rpm = Command::new("rpm")
+        .args(["-q", "--qf", "%{VERSION}", package])
+        .env("LC_ALL", "C.UTF-8")
+        .output();
+    if let Ok(output) = rpm {
+        if output.status.success() {
+            let version = String::from_utf8_lossy(&output.stdout);
+            if version.trim() == expected_version {
+                return Ok(());
+            }
+            return Err(Error::Job(format!(
+                "Po instalaci hlásí systém verzi {} místo {expected_version}.",
+                safe_text(version.trim())
+            )));
+        }
+    }
+    Err(Error::Job(
+        "Po instalaci nelze ověřit nainstalovanou verzi Harboru.".into(),
     ))
 }
 
@@ -588,9 +784,8 @@ fn install_package(kind: PackageKind, path: &Path) -> Result<()> {
         return Ok(());
     }
     let detail = String::from_utf8_lossy(&output.stderr);
-    let hint = argv.join(" ");
     Err(Error::Job(format!(
-        "Instalace se nezdařila. Spusťte ručně: {hint}. {}",
+        "Instalace se nezdařila. {}",
         safe_text(detail.trim())
     )))
 }
@@ -598,11 +793,13 @@ fn install_package(kind: PackageKind, path: &Path) -> Result<()> {
 /// Background check and install so the UI stays responsive. Never installs by itself.
 pub struct UpdateSession {
     lookup: Arc<dyn ReleaseLookup>,
+    installer: Arc<dyn PackageInstaller>,
     product: Product,
     running: String,
     kind: Option<PackageKind>,
     rx: Option<Receiver<UpdateEvent>>,
     pub busy: bool,
+    installing: bool,
     pub decision: Option<UpdateDecision>,
     pub message: String,
 }
@@ -615,16 +812,36 @@ impl UpdateSession {
         Self::with_lookup(product, Arc::new(GithubReleaseLookup))
     }
     pub fn with_lookup(product: Product, lookup: Arc<dyn ReleaseLookup>) -> Self {
+        Self::with_lookup_kind(product, lookup, detect_package_kind())
+    }
+    pub fn with_lookup_kind(
+        product: Product,
+        lookup: Arc<dyn ReleaseLookup>,
+        kind: Option<PackageKind>,
+    ) -> Self {
+        Self::with_parts(product, lookup, kind, Arc::new(SystemInstaller))
+    }
+    pub fn with_parts(
+        product: Product,
+        lookup: Arc<dyn ReleaseLookup>,
+        kind: Option<PackageKind>,
+        installer: Arc<dyn PackageInstaller>,
+    ) -> Self {
         Self {
             lookup,
+            installer,
             product,
             running: env!("CARGO_PKG_VERSION").into(),
-            kind: detect_package_kind(),
+            kind,
             rx: None,
             busy: false,
+            installing: false,
             decision: None,
             message: format!("Běžící verze: {}", env!("CARGO_PKG_VERSION")),
         }
+    }
+    pub fn installing(&self) -> bool {
+        self.installing
     }
     pub fn running(&self) -> &str {
         &self.running
@@ -646,6 +863,8 @@ impl UpdateSession {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.busy = true;
+        self.installing = false;
+        self.decision = None;
         self.message = "Kontroluji nejnovější vydání na GitHubu…".into();
         thread::spawn(move || {
             let _ = tx.send(UpdateEvent::Checked(check_for_update(
@@ -658,26 +877,44 @@ impl UpdateSession {
         true
     }
     pub fn start_install(&mut self) -> bool {
-        if self.busy {
-            return false;
-        }
         let Some(offer) = self.offer().cloned() else {
             self.message = "Nejdřív zkontrolujte aktualizace.".into();
             return false;
         };
-        if !offer.can_install() {
+        self.start_install_confirmed(&offer)
+    }
+    /// Install only the offer the user confirmed. A newer check invalidates it.
+    pub fn start_install_confirmed(&mut self, confirmed: &UpdateOffer) -> bool {
+        if self.busy {
+            return false;
+        }
+        let Some(current) = self.offer() else {
+            self.message = "Nejdřív zkontrolujte aktualizace.".into();
+            return false;
+        };
+        if current != confirmed {
+            self.message =
+                "Nabídka aktualizace se změnila. Zkontrolujte vydání znovu a potvrďte novou verzi."
+                    .into();
+            return false;
+        }
+        if !confirmed.can_install() {
             self.message = "Pro tento systém není k dispozici balíček DEB ani RPM.".into();
             return false;
         }
         let lookup = Arc::clone(&self.lookup);
+        let installer = Arc::clone(&self.installer);
+        let offer = confirmed.clone();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.busy = true;
+        self.installing = true;
         self.message = format!("Stahuji a instaluji Harbor {}…", offer.latest);
         thread::spawn(move || {
-            let _ = tx.send(UpdateEvent::Installed(install_update(
+            let _ = tx.send(UpdateEvent::Installed(install_update_with(
                 lookup.as_ref(),
                 &offer,
+                installer.as_ref(),
             )));
         });
         true
@@ -710,6 +947,7 @@ impl UpdateSession {
             }
             Ok(UpdateEvent::Installed(result)) => {
                 self.busy = false;
+                self.installing = false;
                 self.rx = None;
                 self.message = match result {
                     Ok(text) => text,
@@ -719,6 +957,7 @@ impl UpdateSession {
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.busy = false;
+                self.installing = false;
                 self.rx = None;
                 self.message = "Kontrola aktualizace byla přerušena.".into();
             }
@@ -780,7 +1019,7 @@ fn allowed_host(host: &str) -> bool {
         || host.ends_with(".githubusercontent.com")
 }
 
-type HttpResponse = (u16, Vec<(String, String)>, Vec<u8>);
+pub type HttpResponse = (u16, Vec<(String, String)>, Vec<u8>);
 
 fn https_get_once(url: &str, limit: usize) -> Result<HttpResponse> {
     let rest = url
@@ -841,7 +1080,7 @@ fn https_get_once(url: &str, limit: usize) -> Result<HttpResponse> {
     parse_http_response(&raw, limit)
 }
 
-fn parse_http_response(raw: &[u8], limit: usize) -> Result<HttpResponse> {
+pub fn parse_http_response(raw: &[u8], limit: usize) -> Result<HttpResponse> {
     let split = raw
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -880,7 +1119,12 @@ fn parse_http_response(raw: &[u8], limit: usize) -> Result<HttpResponse> {
         if length > limit {
             return Err(Error::Job("Odpověď GitHubu je příliš velká.".into()));
         }
-        body.get(..length.min(body.len())).unwrap_or(body).to_vec()
+        if body.len() < length {
+            return Err(Error::Job(
+                "Odpověď GitHubu je kratší, než uvádí Content-Length.".into(),
+            ));
+        }
+        body[..length].to_vec()
     } else {
         if body.len() > limit {
             return Err(Error::Job("Odpověď GitHubu je příliš velká.".into()));

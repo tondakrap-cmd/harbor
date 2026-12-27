@@ -1,6 +1,6 @@
 use harbor_core::*;
 use sha2::{Digest, Sha256};
-use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
 
 fn asset(name: &str) -> ReleaseAsset {
     ReleaseAsset {
@@ -183,7 +183,8 @@ fn update_session_uses_the_lookup_double_without_network() {
         )),
         ..Default::default()
     };
-    let mut session = UpdateSession::with_lookup(Product::Tui, Arc::new(lookup));
+    let mut session =
+        UpdateSession::with_lookup_kind(Product::Tui, Arc::new(lookup), Some(PackageKind::Deb));
     assert!(session.running().starts_with(env!("CARGO_PKG_VERSION")));
     assert!(session.start_check());
     for _ in 0..50 {
@@ -229,4 +230,180 @@ fn staging_rejects_an_existing_directory_and_keeps_owner_only_permissions() {
 
     drop(staged);
     let _ = fs::remove_dir_all(&parent);
+}
+
+fn sized_asset(name: &str, size: u64) -> ReleaseAsset {
+    ReleaseAsset {
+        name: name.into(),
+        url: format!("https://github.com/tondakrap-cmd/harbor/releases/download/v0.7.0/{name}"),
+        size,
+    }
+}
+
+#[test]
+fn package_selection_requires_matching_version_arch_and_binary_rpm() {
+    let wrong_then_right = release(
+        "v0.7.0",
+        false,
+        vec![
+            sized_asset("harbor_0.6.1-1_amd64.deb", 12),
+            sized_asset("harbor_0.7.0-1_amd64.deb", 12),
+        ],
+    );
+    let right_then_wrong = release(
+        "v0.7.0",
+        false,
+        vec![
+            sized_asset("harbor_0.7.0-1_amd64.deb", 12),
+            sized_asset("harbor_0.6.1-1_amd64.deb", 12),
+        ],
+    );
+    for release in [&wrong_then_right, &right_then_wrong] {
+        assert_eq!(
+            select_package(release, Product::Desktop, PackageKind::Deb)
+                .unwrap()
+                .map(|asset| asset.name.as_str()),
+            Some("harbor_0.7.0-1_amd64.deb")
+        );
+    }
+
+    let src_then_bin = release(
+        "v0.7.0",
+        false,
+        vec![
+            sized_asset("harbor-0.7.0-1.el9.src.rpm", 12),
+            sized_asset("harbor-0.7.0-1.el9.x86_64.rpm", 12),
+        ],
+    );
+    let bin_then_src = release(
+        "v0.7.0",
+        false,
+        vec![
+            sized_asset("harbor-0.7.0-1.el9.x86_64.rpm", 12),
+            sized_asset("harbor-0.7.0-1.el9.src.rpm", 12),
+        ],
+    );
+    for release in [&src_then_bin, &bin_then_src] {
+        assert_eq!(
+            select_package(release, Product::Desktop, PackageKind::Rpm)
+                .unwrap()
+                .map(|asset| asset.name.as_str()),
+            Some("harbor-0.7.0-1.el9.x86_64.rpm")
+        );
+    }
+}
+
+struct RecordingInstaller {
+    seen: std::sync::Mutex<Vec<String>>,
+    delay: std::time::Duration,
+    fail: bool,
+}
+impl PackageInstaller for RecordingInstaller {
+    fn install(
+        &self,
+        _product: Product,
+        _kind: PackageKind,
+        path: &Path,
+        _expected_version: &str,
+    ) -> harbor_core::Result<()> {
+        if !self.delay.is_zero() {
+            std::thread::sleep(self.delay);
+        }
+        self.seen
+            .lock()
+            .unwrap()
+            .push(path.file_name().unwrap().to_string_lossy().into_owned());
+        if self.fail {
+            Err(harbor_core::Error::Job("autorizace zamítnuta".into()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[test]
+fn incomplete_download_never_reaches_the_installer() {
+    let package = sized_asset("harbor_0.7.0-1_amd64.deb", 12);
+    let lookup = StaticReleaseLookup {
+        latest: Some(release("v0.7.0", false, vec![package.clone()])),
+        downloads: vec![(package.url.clone(), b"abc".to_vec())],
+        ..Default::default()
+    };
+    let offer = match check_for_update(&lookup, "0.6.1", Product::Desktop, Some(PackageKind::Deb))
+        .unwrap()
+    {
+        UpdateDecision::Newer(offer) => offer,
+        other => panic!("{other:?}"),
+    };
+    let installer = RecordingInstaller {
+        seen: std::sync::Mutex::new(Vec::new()),
+        delay: std::time::Duration::ZERO,
+        fail: false,
+    };
+    let error = install_update_with(&lookup, &offer, &installer)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("3 B") && error.contains("12 B"), "{error}");
+    assert!(installer.seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn short_http_body_is_rejected_when_content_length_is_larger() {
+    let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nabc";
+    let error = parse_http_response(raw, 1024).unwrap_err().to_string();
+    assert!(error.contains("kratší"), "{error}");
+}
+
+#[test]
+fn failed_install_hint_does_not_point_at_a_deleted_temp_file() {
+    let bytes = b"package-bytes";
+    let package = sized_asset("harbor_0.7.0-1_amd64.deb", bytes.len() as u64);
+    let lookup = StaticReleaseLookup {
+        latest: Some(release("v0.7.0", false, vec![package.clone()])),
+        downloads: vec![(package.url.clone(), bytes.to_vec())],
+        ..Default::default()
+    };
+    let offer = match check_for_update(&lookup, "0.6.1", Product::Desktop, Some(PackageKind::Deb))
+        .unwrap()
+    {
+        UpdateDecision::Newer(offer) => offer,
+        other => panic!("{other:?}"),
+    };
+    let installer = RecordingInstaller {
+        seen: std::sync::Mutex::new(Vec::new()),
+        delay: std::time::Duration::ZERO,
+        fail: true,
+    };
+    let error = install_update_with(&lookup, &offer, &installer)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("releases/tag/v0.7.0"), "{error}");
+    assert!(!error.contains("harbor-update-"), "{error}");
+    assert!(!error.contains("/tmp/"), "{error}");
+}
+
+#[test]
+fn confirmed_offer_is_invalidated_when_a_new_check_starts() {
+    let lookup = StaticReleaseLookup {
+        latest: Some(release(
+            "v0.7.0",
+            false,
+            vec![sized_asset("harbor_0.7.0-1_amd64.deb", 4)],
+        )),
+        ..Default::default()
+    };
+    let mut session =
+        UpdateSession::with_lookup_kind(Product::Desktop, Arc::new(lookup), Some(PackageKind::Deb));
+    assert!(session.start_check());
+    for _ in 0..50 {
+        session.poll();
+        if !session.busy {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let confirmed = session.offer().cloned().unwrap();
+    assert!(session.start_check());
+    assert!(session.offer().is_none());
+    assert!(!session.start_install_confirmed(&confirmed));
 }

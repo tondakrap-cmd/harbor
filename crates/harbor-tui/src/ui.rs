@@ -815,7 +815,11 @@ impl App {
     }
     pub fn tick(&mut self) {
         self.session.tick(self.settings.refresh_seconds);
+        let update_busy = self.updates.busy;
         self.updates.poll();
+        if update_busy && !self.updates.busy {
+            self.say(self.updates.message.clone());
+        }
         self.sync_server_scope();
         self.recheck_confirmation();
         if !self.session.stale && self.session.snapshot.is_some() {
@@ -834,9 +838,16 @@ impl App {
         }
     }
     pub fn finish_jobs(&mut self) {
-        while self.session.has_pending_jobs() || self.session.has_unfinished_writes() {
+        while self.session.has_pending_jobs()
+            || self.session.has_unfinished_writes()
+            || self.updates.installing()
+        {
             self.session.tick(300);
-            if self.session.has_pending_jobs() || self.session.has_unfinished_writes() {
+            self.updates.poll();
+            if self.session.has_pending_jobs()
+                || self.session.has_unfinished_writes()
+                || self.updates.installing()
+            {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
@@ -3367,7 +3378,9 @@ impl App {
             .then_some(db)
     }
     fn request_quit(&mut self) {
-        if self.session.has_pending_jobs() || self.session.has_unfinished_writes() {
+        if self.updates.installing() {
+            self.say("Instalace aktualizace ještě běží. Počkejte na dokončení.");
+        } else if self.session.has_pending_jobs() || self.session.has_unfinished_writes() {
             self.say("Zápis ještě běží. Počkejte na dokončení.");
         } else {
             self.quit = true;
@@ -4208,7 +4221,9 @@ impl App {
                 }
             }
             Action::InstallUpdate => {
-                if let Some(offer) = self.updates.offer().cloned() {
+                if self.updates.busy {
+                    self.say("Kontrola nebo instalace aktualizace ještě běží.");
+                } else if let Some(offer) = self.updates.offer().cloned() {
                     if offer.can_install() {
                         self.confirm = Some(Confirmation::new(Pending::Update(offer)));
                     } else {
@@ -5052,8 +5067,8 @@ impl App {
                         self.reload_backups();
                         return;
                     }
-                    Pending::Update(_) => {
-                        self.updates.start_install();
+                    Pending::Update(offer) => {
+                        self.updates.start_install_confirmed(offer);
                         self.say(self.updates.message.clone());
                         return;
                     }

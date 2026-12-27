@@ -44,7 +44,11 @@ impl Harbor {
         if !native && !quit {
             return;
         }
-        if self.switch_blocked() || self.session.has_pending_jobs() {
+        if self.updates.installing() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.message =
+                "Probíhá instalace aktualizace. Harbor zůstane otevřený, dokud neskončí.".into();
+        } else if self.switch_blocked() || self.session.has_pending_jobs() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.message = "Probíhá operace. Harbor zůstane otevřený, aby nedošlo k přerušení zápisu. Po dokončení okno zavřete znovu.".into();
         } else if quit {
@@ -55,7 +59,11 @@ impl Harbor {
     pub(super) fn tick(&mut self) {
         let restoring = self.restoring();
         self.session.tick(self.settings.refresh_seconds);
+        let update_busy = self.updates.busy;
         self.updates.poll();
+        if update_busy && !self.updates.busy {
+            self.message = self.updates.message.clone();
+        }
         if !self.session.worker.busy {
             self.jobs.write_submitted = false;
         }
