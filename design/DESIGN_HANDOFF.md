@@ -1,3 +1,9 @@
+> **Archiv – původní předání grafických podkladů.** Níže jsou návrhové
+> požadavky, nikoli popis všech obrazovek aplikace. V Harboru 0.6.1 se
+> palety vkládají při sestavení; skutečná písma a způsob vykreslení popisuje
+> [architektura](../docs/ARCHITECTURE.md). [Spuštění programu](../README.md)
+> nevyžaduje FigCraft.
+
 # Harbor grafické podklady pro vývoj
 
 Implementovat čtyři skiny stejného nástroje. Všechny jsou volitelné

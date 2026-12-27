@@ -4,7 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ "${1:-}" == --repackage ]]; then exec bash scripts/repackage-ubuntu.sh; fi
 mkdir -p .build-tools dist/ubuntu-24.04
-tar --exclude=./.git --exclude=./.agents --exclude=./.aws --exclude=./.codex --exclude=./.build-tools --exclude=./.test-data --exclude=./target --exclude=./dist -czf .build-tools/ubuntu-source.tar.gz .
+tar -czf .build-tools/ubuntu-source.tar.gz Cargo.toml Cargo.lock rust-toolchain.toml LICENSE README.md \
+  crates packaging design/{themes,tui-themes}.json scripts/{package.sh,licenses.py,build-info.py}
 podman run --rm --name harbor-build-ubuntu \
   -e http_proxy -e https_proxy -e no_proxy -e HTTP_PROXY -e HTTPS_PROXY -e NO_PROXY \
   -v "$PWD/.build-tools/ubuntu-source.tar.gz:/source.tar.gz:ro,z" \

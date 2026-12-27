@@ -9,7 +9,7 @@ license.workspace = true
 harbor-core.workspace = true
 harbor-themes.workspace = true
 zeroize.workspace = true
-ratatui.workspace = true
+ratatui = { workspace = true, features = ["unstable-rendered-line-info"] }
 crossterm.workspace = true
 signal-hook.workspace = true
 

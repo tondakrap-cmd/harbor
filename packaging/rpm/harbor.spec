@@ -4,14 +4,18 @@ Release: %{harbor_release}%{?dist}
 Summary: Desktop MariaDB manager
 License: MIT AND OFL-1.1
 BuildArch: x86_64
+Requires: ca-certificates
+Suggests: openssh-clients
 Requires: libX11, libXcursor, libXrandr, libXi, libxkbcommon, libxkbcommon-x11, libwayland-client, libglvnd-glx, libglvnd-egl
 
 %description
-Harbor desktop MariaDB manager, four skins and a shared Rust core.
+Graphical MariaDB administration, monitoring and backup client.
 
 %package -n harbor-tui
 Summary: Standalone terminal MariaDB manager
 License: MIT
+Requires: ca-certificates
+Suggests: openssh-clients
 
 %description -n harbor-tui
 Harbor terminal client for local terminals and SSH, without GUI dependencies.

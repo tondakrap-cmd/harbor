@@ -1,3 +1,10 @@
+> **Archiv – zadání prvního vydání před implementací.** Původní požadavky
+> a etapy níže nejsou popisem současného stavu ani výsledkem ověření.
+> Harbor 0.6.1 už obsahuje mimo jiné mazání databází a účtů, zálohy, správu
+> služby a konfigurace, replikaci, SQL konzoli a porovnání serverů.
+> Aktuálně: [návod](README.md), [architektura](docs/ARCHITECTURE.md),
+> [stav ověření](docs/VALIDATION.md) a [historie změn](CHANGELOG.md).
+
 # Harbor správce MariaDB
 
 Vytvořit správce lokálních i vzdálených MariaDB serverů v Rustu pro Ubuntu

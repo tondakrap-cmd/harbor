@@ -27,7 +27,7 @@ impl ConsoleJob {
     pub fn running(&self) -> bool {
         self.state.lock().map(|s| s.is_none()).unwrap_or(false)
     }
-    /// KILL QUERY on the console's connection, from a separate short connection.
+    /// Cancel only the statement still running on the console connection.
     pub fn cancel(&self) {
         let id = self.connection_id.load(Ordering::Relaxed);
         let Some(options) = self.options.clone() else {
@@ -36,6 +36,8 @@ impl ConsoleJob {
         if id == 0 {
             return;
         }
+        let active = Arc::clone(&self.connection_id);
+        let sql = self.statement.clone();
         std::thread::spawn(move || {
             if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -43,9 +45,25 @@ impl ConsoleJob {
             {
                 runtime.block_on(async move {
                     if let Ok(mut conn) = MySqlConnection::connect_with(&options).await {
-                        let _ = sqlx::raw_sql(&format!("KILL QUERY {id}"))
-                            .execute(&mut conn)
-                            .await;
+                        // Resolving the current QUERY_ID avoids hitting a later
+                        // statement if the target finishes during cancellation.
+                        let query = sqlx::query_scalar::<_, u64>(
+                            "SELECT CAST(QUERY_ID AS UNSIGNED) FROM information_schema.PROCESSLIST \
+                             WHERE ID=? AND COMMAND IN ('Query','Execute') AND QUERY_ID<>0 \
+                             AND (BINARY INFO=BINARY ? OR BINARY INFO=BINARY ?)",
+                        )
+                        .bind(id)
+                        .bind(&sql)
+                        .bind(timed_statement(&sql))
+                        .fetch_optional(&mut conn)
+                        .await;
+                        if let Ok(Some(query_id)) = query {
+                            if active.load(Ordering::Relaxed) == id {
+                                let _ = sqlx::raw_sql(&format!("KILL QUERY ID {query_id}"))
+                                    .execute(&mut conn)
+                                    .await;
+                            }
+                        }
                     }
                 });
             }
@@ -77,6 +95,7 @@ pub(crate) fn spawn(
             }
             Err(_) => Err(ConsoleError::Other(Error::Worker)),
         };
+        connection_id.store(0, Ordering::Relaxed);
         if let Ok(mut slot) = state.lock() {
             *slot = Some(result.map_err(|e| e.to_string()));
         }
@@ -118,6 +137,14 @@ impl From<Error> for ConsoleError {
         Self::Other(error)
     }
 }
+fn timed_statement(statement: &str) -> String {
+    let upper = statement.trim_start().to_ascii_uppercase();
+    if upper.starts_with("SELECT") || upper.starts_with("WITH") {
+        format!("SET STATEMENT max_statement_time={CONSOLE_SECONDS} FOR {statement}")
+    } else {
+        statement.to_string()
+    }
+}
 async fn run(
     options: Option<MySqlConnectOptions>,
     database: &str,
@@ -146,7 +173,22 @@ async fn run(
         ..Default::default()
     };
     if kind == ConsoleKind::Write {
+        // A standalone statement uses a fresh connection. Server defaults may
+        // disable autocommit; closing it would silently roll back successful DML.
+        // Never append COMMIT: a procedure may own its own transaction.
+        sqlx::raw_sql("SET SESSION autocommit=1")
+            .execute(&mut conn)
+            .await?;
         let done = sqlx::raw_sql(statement).execute(&mut conn).await?;
+        let open: u64 = sqlx::query_scalar("SELECT CAST(@@in_transaction AS UNSIGNED)")
+            .fetch_one(&mut conn)
+            .await?;
+        if open != 0 {
+            sqlx::raw_sql("ROLLBACK").execute(&mut conn).await?;
+            return Err(Error::Validation(
+                "Příkaz nechal otevřenou transakci. Konzole ji vrátila zpět; každý příkaz má vlastní spojení.".into(),
+            ).into());
+        }
         result.affected = Some(done.rows_affected());
         result.elapsed_ms = started.elapsed().as_millis() as u64;
         return Ok(result);
@@ -156,12 +198,7 @@ async fn run(
     sqlx::raw_sql("START TRANSACTION READ ONLY")
         .execute(&mut conn)
         .await?;
-    let upper = statement.trim_start().to_ascii_uppercase();
-    let text = if upper.starts_with("SELECT") || upper.starts_with("WITH") {
-        format!("SET STATEMENT max_statement_time={CONSOLE_SECONDS} FOR {statement}")
-    } else {
-        statement.to_string()
-    };
+    let text = timed_statement(statement);
     {
         let mut stream = sqlx::raw_sql(&text).fetch(&mut conn);
         while let Some(row) = stream.try_next().await? {
@@ -229,5 +266,70 @@ fn demo_result(statement: &str) -> QueryResult {
         truncated: false,
         affected: None,
         elapsed_ms: 3,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    #[ignore = "requires a guarded private HARBOR_AUTOCOMMIT_TEST_SOCKET with --autocommit=0"]
+    async fn standalone_dml_persists_but_explicit_transactions_are_not_committed() -> Result<()> {
+        let path = std::env::var("HARBOR_AUTOCOMMIT_TEST_SOCKET").unwrap();
+        let profile = Profile {
+            user: std::env::var("USER").unwrap(),
+            transport: Transport::Unix { path },
+            ..Default::default()
+        };
+        let options = crate::backend::connect_options(&profile, &Secret::default())?;
+        let mut admin = MySqlConnection::connect_with(&options).await?;
+        let guard: String = sqlx::query_scalar(
+            "SELECT marker FROM harbor_test_guard.instance WHERE @@skip_networking=1 AND @@autocommit=0",
+        ).fetch_one(&mut admin).await?;
+        assert_eq!(guard, "isolated-harbor-integration");
+        let db = new_profile_id();
+        let quoted = identifier(&db)?;
+        sqlx::raw_sql(&format!(
+            "CREATE DATABASE {quoted}; USE {quoted}; CREATE TABLE t(id INT PRIMARY KEY) ENGINE=InnoDB"
+        )).execute(&mut admin).await?;
+        sqlx::raw_sql(
+            "CREATE PROCEDURE open_trx() BEGIN START TRANSACTION; INSERT INTO t VALUES (2); END",
+        )
+        .execute(&mut admin)
+        .await?;
+        let id = AtomicU64::new(0);
+        let write = |sql| run(Some(options.clone()), &db, sql, ConsoleKind::Write, &id);
+        let inserted = write("INSERT INTO t VALUES (1)")
+            .await
+            .map_err(|e| Error::Job(e.to_string()))?;
+        assert_eq!(inserted.affected, Some(1));
+        assert!(write("CALL open_trx()").await.is_err());
+        let ids: Vec<i32> = sqlx::query_scalar("SELECT id FROM t ORDER BY id")
+            .fetch_all(&mut admin)
+            .await?;
+        assert_eq!(ids, [1]);
+        sqlx::raw_sql(&format!("DROP DATABASE {quoted}"))
+            .execute(&mut admin)
+            .await?;
+
+        let job = spawn(
+            Some(options),
+            String::new(),
+            "SELECT SLEEP(10)".into(),
+            ConsoleKind::Read,
+        );
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while job.running() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            job.cancel();
+        }
+        assert!(
+            !job.running(),
+            "cancellation should interrupt the observed query"
+        );
+        assert_eq!(job.connection_id.load(Ordering::Relaxed), 0);
+        Ok(())
     }
 }

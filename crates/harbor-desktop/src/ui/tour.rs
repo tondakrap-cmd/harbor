@@ -15,8 +15,19 @@ pub struct Tour {
 }
 impl Tour {
     pub fn new(ctx: &egui::Context, dir: PathBuf, socket: Option<String>) -> Self {
-        let mut app = Harbor::new(ctx, socket.is_none());
+        let startup = std::env::var_os("HARBOR_TOUR_STARTUP").is_some();
+        let mut app = Harbor::new(ctx, socket.is_none() && !startup);
         app.store = None;
+        if startup {
+            return Self {
+                app,
+                dir,
+                steps: vec![("startup".into(), Box::new(|_| {}))],
+                step: 0,
+                frames: 0,
+                requested: false,
+            };
+        }
         if let Ok(port) = std::env::var("HARBOR_TOUR_HOST_DB_PORT") {
             app.session.connect(
                 Profile {
@@ -180,11 +191,11 @@ impl Tour {
                     a.locks_view = false;
                     set(a, PERFORMANCE);
                     if a.selected_stat.is_none() {
-                        a.selected_stat = a
-                            .session
-                            .performance
-                            .as_ref()
-                            .and_then(|p| p.statements.first().map(|s| s.query.clone()));
+                        a.selected_stat = a.session.performance.as_ref().and_then(|p| {
+                            p.statements
+                                .first()
+                                .map(|s| (s.schema.clone(), s.query.clone()))
+                        });
                     }
                 }),
             ));
@@ -313,34 +324,35 @@ impl eframe::App for Tour {
         }
         self.app.render(ctx);
         ctx.request_repaint();
-        let idle = self.app.session.snapshot.is_some()
-            && !self.app.session.worker.busy
-            && !self.app.session.has_pending()
-            && (self.app.page != HEALTH || self.app.session.health.is_some())
-            && (self.app.page != VARIABLES || self.app.session.variables.is_some())
-            && (self.app.page != PERFORMANCE || self.app.session.performance.is_some())
-            && (self.app.page != REPLICATION || self.app.session.replication.is_some())
-            && (self.app.page != COMPARE
-                || self
-                    .app
-                    .session
-                    .compare
-                    .as_ref()
-                    .is_some_and(|c| !c.running()))
-            && (self.app.page != CONSOLE
-                || self
-                    .app
-                    .session
-                    .console
-                    .as_ref()
-                    .is_some_and(|c| !c.running()))
-            && (self.app.page != PROCESSES
-                || !self.app.locks_view
-                || self.app.session.locks.is_some())
-            && (self.app.page != SERVICE
-                || self.app.session.host.is_none()
-                || (!self.app.session.host_busy() && self.app.session.host_logs.is_some())
-                || self.app.session.host_error.is_some());
+        let idle = self.app.page == CONNECTION
+            || self.app.session.snapshot.is_some()
+                && !self.app.session.worker.busy
+                && !self.app.session.has_pending()
+                && (self.app.page != HEALTH || self.app.session.health.is_some())
+                && (self.app.page != VARIABLES || self.app.session.variables.is_some())
+                && (self.app.page != PERFORMANCE || self.app.session.performance.is_some())
+                && (self.app.page != REPLICATION || self.app.session.replication.is_some())
+                && (self.app.page != COMPARE
+                    || self
+                        .app
+                        .session
+                        .compare
+                        .as_ref()
+                        .is_some_and(|c| !c.running()))
+                && (self.app.page != CONSOLE
+                    || self
+                        .app
+                        .session
+                        .console
+                        .as_ref()
+                        .is_some_and(|c| !c.running()))
+                && (self.app.page != PROCESSES
+                    || !self.app.locks_view
+                    || self.app.session.locks.is_some())
+                && (self.app.page != SERVICE
+                    || self.app.session.host.is_none()
+                    || (!self.app.session.host_busy() && self.app.session.host_logs.is_some())
+                    || self.app.session.host_error.is_some());
         self.frames += 1;
         if idle && self.frames > 12 && !self.requested && self.step < self.steps.len() {
             self.requested = true;

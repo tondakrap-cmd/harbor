@@ -33,7 +33,7 @@ fn run() -> io::Result<()> {
         return Ok(());
     }
     if args.iter().any(|a| a == "--help") {
-        println!("harbor-tui [--demo] [--ascii] [--colors=16|mono|truecolor]\nF1 nápověda • F10, F9 nebo Alt+M nabídka • Ctrl+C konec\nBez --demo se aplikace nepřipojí automaticky k žádnému serveru.\n\n{}", harbor_core::cli::USAGE);
+        println!("harbor-tui [--demo] [--ascii] [--colors=16|mono|truecolor]\nF1 nebo ? nápověda • : hledat akci • / filtr • F2 SQL • F3 profily • F5 obnovit\nF10, F9 nebo Alt+M nabídka • Ctrl+C konec • minimálně 56 × 16\nBez --demo se aplikace nepřipojí automaticky k žádnému serveru.\n\n{}", harbor_core::cli::USAGE);
         return Ok(());
     }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -55,6 +55,13 @@ fn run() -> io::Result<()> {
         hook(info);
     }));
     let mut app = ui::App::new(&args);
+    let result = interactive(&mut app, &stop);
+    // A closed SSH transport can end the event loop independently of the keyboard.
+    // Restore the terminal first, then let accepted jobs finish on their own threads.
+    app.finish_jobs();
+    result
+}
+fn interactive(app: &mut ui::App, stop: &AtomicBool) -> io::Result<()> {
     let _guard = TerminalGuard;
     enable_raw_mode()?;
     execute!(io::stdout(), EnterAlternateScreen)?;
@@ -62,10 +69,16 @@ fn run() -> io::Result<()> {
     terminal.clear()?;
     while !app.quit && !stop.load(Ordering::Relaxed) {
         app.tick();
-        terminal.draw(|frame| app.draw(frame))?;
-        if event::poll(Duration::from_millis(100))? {
+        let area = terminal.draw(|frame| app.draw(frame))?.area;
+        if event::poll(app.wakeup().min(Duration::from_millis(500)))? {
             if let Event::Key(key) = event::read()? {
-                app.key(key);
+                // Never accept a blind confirmation in an undersized SSH pane.
+                if ui::App::fits(area)
+                    || key.modifiers.contains(event::KeyModifiers::CONTROL)
+                        && key.code == event::KeyCode::Char('c')
+                {
+                    app.key(key);
+                }
             }
         }
     }

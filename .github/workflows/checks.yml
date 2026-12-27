@@ -19,3 +19,5 @@ jobs:
       - run: cargo fetch --locked
       - name: Packages (offline)
         run: CARGO_HOME="$HOME/.cargo" bash scripts/package.sh
+      - name: Check extracted DEBs and upgrade fixture (no installation)
+        run: bash scripts/test-deb.sh

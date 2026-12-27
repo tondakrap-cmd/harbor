@@ -1,5 +1,9 @@
 # Harbor — čtyři varianty návrhu
 
+Historické předlohy desktopu, ne snímky [Harboru 0.6.1](../../README.md).
+Ověření níže se vztahuje pouze na soubory FigCraft. Skutečná aplikace
+používá [jiná písma](../README.md) a má také samostatné [TUI](../../docs/TUI.md).
+
 Čtyři upravitelné návrhy FigCraft. Každý obsahuje pět obrazovek
 1440 × 960 a 27 navigačních interakcí. Tři nové varianty mají navíc
 sdílené barevné a typografické styly.
@@ -18,8 +22,7 @@ obrazovky v mřížce 2 × 2.
 | Original | `../harbor-mariadb.figcraft` | Původní koncept se světlým obsahem, tmavým postranním panelem a tyrkysovými akcenty. |
 
 První dva směry jsou volné vizuální inspirace. Harbor má vlastní značku;
-nejde o oficiální produkty Anthropic ani Apple. Cílovou aplikací zůstává
-desktopový správce MariaDB v Rustu pro AlmaLinux a Ubuntu.
+nejde o oficiální produkty Anthropic ani Apple.
 
 ## Prohlížení
 
@@ -35,8 +38,7 @@ aktivní spojení a nové připojení. Kliká levá navigace, Přidat připojen�
 Připojit a odkaz z upozornění na dlouhé dotazy.
 
 Ostatní tlačítka a formuláře jsou pouze vizuální návrh. Data jsou smyšlená;
-návrhy nekomunikují s MariaDB. Konfigurace systému vyžaduje samostatnou
-implementaci. Náhledové PNG jsou ve složkách `previews/`.
+návrhy nekomunikují s MariaDB. Náhledové PNG jsou ve složkách `previews/`.
 
 ## Editace a reprodukce
 

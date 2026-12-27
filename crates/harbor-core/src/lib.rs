@@ -11,6 +11,7 @@ mod model;
 pub mod schedule;
 pub mod secrets;
 mod sql;
+mod triage;
 mod worker;
 pub use admin::*;
 pub use backend::Backend;
@@ -32,4 +33,5 @@ pub use host::{
 };
 pub use model::*;
 pub use sql::preview;
+pub use triage::{Incident, IncidentTarget, Triage};
 pub use worker::{Operation, OperationKind, Response, Session, Worker};

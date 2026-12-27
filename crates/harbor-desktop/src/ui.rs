@@ -4,6 +4,14 @@ use harbor_themes::{desktop, rgb, ThemeId};
 use std::collections::BTreeSet;
 use zeroize::Zeroizing;
 
+mod design;
+mod jobs;
+mod overview;
+mod profiles;
+mod workspace;
+use design::*;
+use workspace::{endpoint, Workspace};
+
 const PAGES: [&str; 14] = [
     "Přehled serveru",
     "Databáze",
@@ -37,17 +45,17 @@ const COMPARE: usize = 13;
 /// Order of the pages in the sidebar (indices into PAGES).
 const NAV: [usize; 14] = [
     OVERVIEW,
-    DATABASES,
-    ACCOUNTS,
     PROCESSES,
     PERFORMANCE,
-    CONSOLE,
-    REPLICATION,
-    COMPARE,
-    VARIABLES,
     HEALTH,
+    REPLICATION,
+    DATABASES,
+    CONSOLE,
+    ACCOUNTS,
+    VARIABLES,
     SERVICE,
     BACKUPS,
+    COMPARE,
     CONNECTION,
     SETTINGS,
 ];
@@ -117,6 +125,8 @@ enum TableSort {
     Free,
 }
 pub struct Harbor {
+    jobs: jobs::Jobs,
+    workspace: Workspace,
     session: Session,
     store: Option<ConfigStore>,
     settings: Settings,
@@ -209,7 +219,8 @@ pub struct Harbor {
     locks_view: bool,
     locks_requested: Option<std::time::Instant>,
     selected_trx: Option<u64>,
-    selected_stat: Option<String>,
+    selected_stat: Option<(String, String)>,
+    incident_channel: Option<String>,
     selected_binlog: Option<String>,
     loaded_performance: Option<u64>,
     loaded_replication: Option<u64>,
@@ -232,6 +243,8 @@ struct Palette {
     muted: Color32,
     border: Color32,
     accent: Color32,
+    bright: Color32,
+    good: Color32,
     tint: Color32,
     warn: Color32,
     radius: u8,
@@ -250,9 +263,11 @@ impl Palette {
             surface: c("surface"),
             side: c("side"),
             ink: c("ink"),
-            muted: c("muted"),
+            muted: mix(c("muted"), c("ink"), 0.18),
             border: c("border"),
             accent: c("accent"),
+            bright: c("bright"),
+            good: c("good"),
             tint: c("tint"),
             warn: d
                 .colors
@@ -283,6 +298,7 @@ impl Palette {
     }
     fn severity(&self, severity: Severity) -> Color32 {
         match severity {
+            Severity::Critical if self.ink.r() > 200 => Color32::from_rgb(255, 144, 147),
             Severity::Critical => Color32::from_rgb(0xC0, 0x23, 0x23),
             Severity::Warning => self.warn,
             Severity::Info => self.muted,
@@ -353,6 +369,10 @@ impl Harbor {
                 include_bytes!("../assets/LiberationSans-Regular.ttf").as_slice(),
             ),
             (
+                "Harbor Bold",
+                include_bytes!("../assets/LiberationSans-Bold.ttf").as_slice(),
+            ),
+            (
                 "Harbor Serif",
                 include_bytes!("../assets/LiberationSerif-Regular.ttf").as_slice(),
             ),
@@ -374,6 +394,11 @@ impl Harbor {
             FontFamily::Name("serif".into()),
             vec!["Harbor Serif".into()],
         );
+        let mut bold_fallback = fonts.families[&FontFamily::Proportional].clone();
+        bold_fallback.insert(0, "Harbor Bold".into());
+        fonts
+            .families
+            .insert(FontFamily::Name("bold".into()), bold_fallback);
         fonts
             .families
             .get_mut(&FontFamily::Monospace)
@@ -392,6 +417,8 @@ impl Harbor {
             .filter(|t| *t != ThemeId::TurboClassic)
             .unwrap_or_default();
         let mut app = Self {
+            jobs: jobs::Jobs::default(),
+            workspace: Workspace::default(),
             session: Session::default(),
             store,
             settings,
@@ -471,6 +498,7 @@ impl Harbor {
             locks_requested: None,
             selected_trx: None,
             selected_stat: None,
+            incident_channel: None,
             selected_binlog: None,
             loaded_performance: None,
             loaded_replication: None,
@@ -485,6 +513,9 @@ impl Harbor {
             compare_export: String::new(),
         };
         app.backup_dir_text = app.settings.backup_dir().display().to_string();
+        if let Some(first) = app.settings.profiles.first().cloned() {
+            app.load_profile(first);
+        }
         if demo {
             app.session.connect(
                 Profile {
@@ -525,6 +556,30 @@ impl Harbor {
         let generation = self.session.worker.generation();
         if generation != self.scope_generation {
             self.scope_generation = generation;
+            self.filters = Default::default();
+            self.workspace.previous_sql = None;
+            self.workspace.drilling = None;
+            self.workspace.refresh_host_after_busy = false;
+            self.workspace.incident_index = 0;
+            self.workspace.show_gaps = false;
+            self.workspace.running_only = false;
+            self.workspace.table_filter.clear();
+            self.console_sql = "SELECT ".into();
+            self.console_db.clear();
+            self.session.console_history.clear();
+            self.locks_requested = None;
+            self.selected_trx = None;
+            self.selected_stat = None;
+            self.incident_channel = None;
+            self.selected_binlog = None;
+            self.selected_finding = None;
+            self.selected_diff = None;
+            self.confirm_text.clear();
+            self.ask_text.clear();
+            self.backup_form_open = false;
+            self.schedule_open = false;
+            self.schedule_preview = None;
+            self.draft = None;
             self.selected_db = None;
             self.selected_table = None;
             self.selected_account = None;
@@ -540,17 +595,23 @@ impl Harbor {
             // Restores, service actions and configuration writes target one server.
             if matches!(
                 self.ask,
-                Some(Ask::Restore(_) | Ask::Service(_) | Ask::WriteConfig(_))
+                Some(
+                    Ask::Restore(_) | Ask::Service(_) | Ask::WriteConfig(_) | Ask::ConsoleWrite(..)
+                )
             ) {
                 self.ask = None;
-            }
-            if self.draft == Some(Draft::SetVariable) {
-                self.draft = None;
             }
         }
         let Some(snapshot) = self.session.snapshot.clone() else {
             return;
         };
+        if let Some(old) = &self.selected_process {
+            self.selected_process = snapshot
+                .processes
+                .iter()
+                .find(|x| x.id == old.id && x.user == old.user && x.host == old.host)
+                .cloned();
+        }
         if self
             .selected_account
             .as_ref()
@@ -580,7 +641,7 @@ impl Harbor {
     /// The variables and health pages load their data the first time they are shown
     /// for a server; afterwards only on request.
     fn autoload(&mut self) {
-        if self.session.snapshot.is_none() {
+        if self.session.snapshot.is_none() || self.restoring() {
             return;
         }
         let generation = self.session.worker.generation();
@@ -621,6 +682,15 @@ impl Harbor {
         {
             self.locks_requested = Some(std::time::Instant::now());
             self.session.request(Operation::Locks);
+        }
+    }
+    fn detail_status(&self, pending: &'static str) -> &'static str {
+        if self.session.snapshot.is_none() {
+            "Nejprve se připojte k serveru."
+        } else if self.session.worker.busy || self.session.has_pending() {
+            pending
+        } else {
+            "Data nejsou k dispozici. Stiskněte F5 pro nové načtení."
         }
     }
     fn try_save<T>(&mut self, change: impl FnOnce(&mut Settings) -> Result<T>) -> Option<T> {
@@ -733,7 +803,37 @@ impl Harbor {
         self.confirmation = Some(change);
         self.confirmation_focus = true;
     }
+    fn can_write(&self) -> bool {
+        self.session.snapshot.is_some()
+            && !self.session.read_only()
+            && !self.session.stale
+            && !self.restoring()
+    }
+    fn current_target(&self, change: &Change) -> bool {
+        let target = match change {
+            Change::KillConnection { target } | Change::KillQuery { target } => target,
+            _ => return true,
+        };
+        self.session.snapshot.as_ref().is_some_and(|s| {
+            s.source != target.id
+                && s.processes.iter().any(|x| {
+                    x.id == target.id
+                        && x.user == target.user
+                        && x.host == target.host
+                        && x.database == target.database
+                        && x.query_id == target.query_id
+                        && x.query == target.query
+                        && x.command == target.command
+                        && x.seconds >= target.seconds
+                })
+        })
+    }
     fn load_profile(&mut self, profile: Profile) {
+        self.workspace.host_tab = false;
+        self.workspace.show_test = false;
+        self.session.test_result = None;
+        self.ssh_target.clear();
+        self.ssh_port = 22;
         match &profile.transport {
             Transport::Tcp { host, port } => {
                 self.host = host.clone();
@@ -758,10 +858,19 @@ impl Harbor {
         v.panel_fill = p.bg;
         v.window_fill = p.surface;
         v.extreme_bg_color = p.surface;
+        v.faint_bg_color = mix(p.surface, p.ink, 0.025);
+        v.window_stroke = Stroke::new(1., p.border);
+        v.window_corner_radius = p.radius.into();
+        v.hyperlink_color = p.accent;
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1., p.border);
+        v.widgets.noninteractive.fg_stroke.color = p.muted;
+        v.widgets.inactive.bg_fill = p.surface;
+        v.widgets.inactive.weak_bg_fill = p.surface;
+        v.widgets.inactive.fg_stroke.color = p.ink;
         // Selected rows and labels keep the normal text colour, so the highlight must be
         // light on light themes (Original's tint is dark and made selections unreadable).
         v.selection.bg_fill = p.highlight();
-        v.selection.stroke = Stroke::new(1.0, p.ink);
+        v.selection.stroke = Stroke::new(1.5, p.accent);
         for widget in [
             &mut v.widgets.inactive,
             &mut v.widgets.hovered,
@@ -770,26 +879,30 @@ impl Harbor {
             widget.corner_radius = p.radius.min(8).into();
             widget.bg_stroke = Stroke::new(1.0, p.border);
         }
-        v.widgets.hovered.bg_fill = p.highlight();
-        v.widgets.hovered.weak_bg_fill = p.highlight();
+        v.widgets.hovered.bg_fill = mix(p.surface, p.ink, 0.07);
+        v.widgets.hovered.weak_bg_fill = v.widgets.hovered.bg_fill;
         v.widgets.active.bg_fill = p.highlight();
         v.widgets.active.weak_bg_fill = p.highlight();
         v.widgets.hovered.fg_stroke.color = p.ink;
         v.widgets.active.fg_stroke.color = p.ink;
+        v.widgets.hovered.bg_stroke = Stroke::new(1., p.accent);
+        v.widgets.active.bg_stroke = Stroke::new(1., p.accent);
+        v.widgets.inactive.bg_stroke = Stroke::new(1., mix(p.border, p.ink, 0.13));
         ctx.set_visuals(v);
         let mut style = (*ctx.style()).clone();
-        style.spacing.item_spacing = Vec2::new(10.0, 8.0);
-        style.spacing.button_padding = Vec2::new(12.0, 5.0);
-        style.spacing.interact_size.y = 28.0;
+        style.spacing.window_margin = egui::Margin::same(20);
+        style.spacing.item_spacing = Vec2::new(10.0, 7.0);
+        style.spacing.button_padding = Vec2::new(11.0, 6.0);
+        style.spacing.interact_size.y = 30.0;
         style.spacing.icon_width = 17.0;
         style.spacing.icon_width_inner = 10.0;
         style.spacing.icon_spacing = 6.0;
         // One text size for labels, buttons and table rows; headings clearly larger.
         for (text_style, size, family) in [
             (egui::TextStyle::Body, 15.0, FontFamily::Proportional),
-            (egui::TextStyle::Button, 15.0, FontFamily::Proportional),
-            (egui::TextStyle::Heading, 21.0, FontFamily::Proportional),
-            (egui::TextStyle::Small, 12.5, FontFamily::Proportional),
+            (egui::TextStyle::Button, 14.0, FontFamily::Proportional),
+            (egui::TextStyle::Heading, 18.0, p.title(18.).family),
+            (egui::TextStyle::Small, 13.5, FontFamily::Proportional),
             (egui::TextStyle::Monospace, 13.5, FontFamily::Monospace),
         ] {
             style
@@ -808,10 +921,32 @@ impl Harbor {
         detail: impl FnOnce(&mut Self, &mut egui::Ui),
     ) {
         let available = ui.available_size();
-        if available.x >= 980.0 {
-            egui::SidePanel::left(egui::Id::new(id))
+        // An open table needs the detail pane wide enough for KLÍČ and EXTRA.
+        // Below this width the list stacks above the column grid instead of
+        // squeezing those columns off the right edge.
+        let table_detail = self.page == DATABASES && self.selected_table.is_some();
+        let side_by_side = available.x >= 820.0 && !(table_detail && available.x < 1100.0);
+        if side_by_side {
+            egui::SidePanel::left(egui::Id::new((id, "side", table_detail)))
                 .resizable(true)
-                .default_width((available.x * 0.46).max(360.0))
+                .default_width(
+                    available.x
+                        * if matches!(self.page, PROCESSES | PERFORMANCE | VARIABLES) {
+                            0.54
+                        } else if self.page == BACKUPS {
+                            0.58
+                        } else if self.page == DATABASES {
+                            if table_detail {
+                                0.46
+                            } else {
+                                0.52
+                            }
+                        } else if self.page == CONNECTION {
+                            0.35
+                        } else {
+                            0.44
+                        },
+                )
                 .width_range(320.0..=(available.x - 360.0).max(320.0))
                 .frame(egui::Frame::NONE.inner_margin(egui::Margin {
                     right: 8,
@@ -819,10 +954,16 @@ impl Harbor {
                 }))
                 .show_inside(ui, |ui| list(self, ui));
         } else {
-            egui::TopBottomPanel::top(egui::Id::new(id))
+            egui::TopBottomPanel::top(egui::Id::new((id, "top")))
                 .resizable(true)
-                .default_height(available.y * 0.45)
-                .height_range(160.0..=(available.y - 160.0).max(160.0))
+                .default_height(if table_detail {
+                    168.0
+                } else {
+                    available.y * 0.45
+                })
+                .height_range(
+                    if table_detail { 120.0 } else { 160.0 }..=(available.y - 160.0).max(160.0),
+                )
                 .frame(egui::Frame::NONE.inner_margin(egui::Margin {
                     bottom: 8,
                     ..Default::default()
@@ -830,7 +971,7 @@ impl Harbor {
                 .show_inside(ui, |ui| list(self, ui));
         }
         // The separator line sits on the list panel's edge: equal gaps on both sides.
-        let gap = if available.x >= 980.0 {
+        let gap = if side_by_side {
             egui::Margin {
                 left: 8,
                 ..Default::default()
@@ -865,132 +1006,61 @@ impl Harbor {
                 .show(ui, |ui| body(self, ui));
         });
     }
-    fn connection(&mut self, ui: &mut egui::Ui, p: Palette) {
-        toolbar(ui, |ui| {
-            if ui.button("+ Nový profil").clicked() {
-                self.load_profile(Profile::default());
-            }
-            if ui.button("Otevřít DEMO").clicked() {
-                self.session
-                    .connect(self.profile.clone(), Secret::default(), true);
-                self.page = OVERVIEW;
-            }
-            if ui
-                .add_enabled(self.session.profile.is_some(), egui::Button::new("Odpojit"))
-                .clicked()
-            {
-                self.session.disconnect();
-            }
-            ui.label(
-                RichText::new("Heslo se ukládá jen na požádání, a to do systémového úložiště hesel, nikdy do souboru.").color(p.muted),
-            );
-        });
-        let profiles = self.settings.profiles.clone();
-        self.split(
-            ui,
-            "connection_split",
-            |app, ui| {
-                panel_frame(p).show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    let selected = profiles.iter().position(|x| x.id == app.profile.id);
-                    if profiles.is_empty() {
-                        ui.label("Zatím žádný uložený profil. Vyplňte údaje vpravo a uložte.");
-                    }
-                    if let Some(i) = data_table(
-                        ui,
-                        "profiles",
-                        &["PROFIL", "UŽIVATEL", "ZABEZPEČENÍ"],
-                        &[Some(170.0), Some(110.0), None],
-                        profiles.len(),
-                        selected,
-                        None,
-                        |ui, row, col| {
-                            let x = &profiles[row];
-                            match col {
-                                0 => cell(ui, &x.name),
-                                1 => cell(ui, &x.user),
-                                _ => cell(ui, x.security_label()),
-                            }
-                        },
-                    ) {
-                        app.load_profile(profiles[i].clone());
-                    }
-                });
-            },
-            |app, ui| {
-                app.detail_pane(
-                    ui,
-                    p,
-                    "profile_form",
-                    |app, ui| {
-                        ui.heading(if app.profile.id.is_empty() {
-                            "Nový profil".to_string()
-                        } else {
-                            safe_text(&app.profile.name)
-                        });
-                        // Connect cancels a running read; Session refuses it only during a write.
-                        if ui.button("Připojit").clicked() {
-                            app.session.connect(
-                                app.profile.clone(),
-                                Secret(std::mem::take(&mut app.password)),
-                                false,
-                            );
-                            app.page = OVERVIEW;
-                        }
-                        // Queued if a refresh is running; never silently dropped.
-                        if ui.button("Otestovat").clicked() {
-                            app.session.request(Operation::TestConnection {
-                                profile: app.profile.clone(),
-                                password: Secret(app.password.clone()),
-                            });
-                        }
-                        if ui.button("Uložit profil").clicked() {
-                            app.save_profile();
-                        }
-                        if ui
-                            .add_enabled(
-                                app.settings.profile(&app.profile.id).is_some(),
-                                egui::Button::new("Odstranit…"),
-                            )
-                            .clicked()
-                        {
-                            app.request_delete_profile();
-                        }
-                    },
-                    |app, ui| app.profile_form(ui),
-                );
-            },
-        );
-    }
     fn profile_form(&mut self, ui: &mut egui::Ui) {
         field(ui, "Název připojení", &mut self.profile.name, false);
-        ui.checkbox(&mut self.unix, "Lokální Unix socket");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Přenos");
+            ui.selectable_value(&mut self.unix, false, "TCP / IP");
+            ui.selectable_value(&mut self.unix, true, "Lokální Unix socket");
+        });
         if self.unix {
             field(ui, "Cesta k socketu", &mut self.socket, false);
         } else {
-            field(ui, "Hostitel", &mut self.host, false);
-            ui.horizontal(|ui| {
-                ui.label("Port");
-                ui.add(egui::DragValue::new(&mut self.port).range(1..=65535));
+            ui.horizontal_top(|ui| {
+                let width = (ui.available_width() - 100.).max(100.);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(width, 0.),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| field(ui, "Hostitel", &mut self.host, false),
+                );
+                ui.vertical(|ui| {
+                    ui.label(emphasis("Port"));
+                    ui.add_sized(
+                        [76., 32.],
+                        egui::DragValue::new(&mut self.port).range(1..=65535),
+                    );
+                });
             });
         }
-        field(ui, "Uživatel", &mut self.profile.user, false);
-        field(
-            ui,
-            if self.profile.remember_password {
-                "Heslo (prázdné = uložené v systémovém úložišti)"
-            } else {
-                "Heslo (neukládá se)"
-            },
-            &mut self.password,
-            true,
-        );
+        ui.columns(2, |cols| {
+            field(&mut cols[0], "Uživatel", &mut self.profile.user, false);
+            if field(
+                &mut cols[1],
+                if self.profile.remember_password {
+                    "Heslo (prázdné = uložené)"
+                } else {
+                    "Heslo (neukládá se)"
+                },
+                &mut self.password,
+                true,
+            )
+            .changed()
+            {
+                self.workspace.show_test = false;
+            }
+        });
+        ui.add_space(4.);
+        ui.separator();
+        ui.label(emphasis("Zabezpečení"));
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(
                 &mut self.profile.remember_password,
-                "Zapamatovat heslo v systémovém úložišti (GNOME Keyring / KWallet)",
+                "Zapamatovat heslo v systémovém úložišti",
             );
-            if !self.profile.id.is_empty() && ui.button("Zapomenout uložené heslo").clicked() {
+            if !self.profile.id.is_empty()
+                && self.profile.remember_password
+                && ui.button("Zapomenout uložené heslo").clicked()
+            {
                 self.message = match secrets::delete_password(&self.profile.id) {
                     Ok(()) => "Uložené heslo odstraněno ze systémového úložiště.".into(),
                     Err(error) => error.to_string(),
@@ -1009,10 +1079,9 @@ impl Harbor {
                 }
             });
         }
-        ui.checkbox(
-            &mut self.profile.read_only,
-            "Jen pro čtení (produkce): žádné změny, obnovy, akce služby ani zápisy v konzoli",
-        );
+        ui.checkbox(&mut self.profile.read_only, "Jen pro čtení")
+            .on_hover_text("Zablokuje řízené změny, obnovu, akce služby i zápisové příkazy SQL.");
+        ui.small("Heslo není součástí profilu. Režim jen pro čtení nenahrazuje oprávnění MariaDB.");
         if !self.unix {
             let mut insecure = self.profile.tls == TlsMode::InsecureTestOnly;
             ui.checkbox(
@@ -1039,12 +1108,19 @@ impl Harbor {
             }
         };
         ui.add_space(6.0);
-        ui.label(self.profile.security_label());
-        if let Some(result) = &self.session.test_result {
-            ui.label(result);
-        }
-        ui.add_space(10.0);
-        ui.heading("Přístup k serveru");
+        let p = Palette::new(self.theme);
+        badge(
+            ui,
+            p,
+            self.profile.security_label(),
+            if !self.unix && self.profile.tls == TlsMode::InsecureTestOnly {
+                p.warn
+            } else {
+                p.good
+            },
+        );
+    }
+    fn host_form(&mut self, ui: &mut egui::Ui) {
         ui.label(
             RichText::new(
                 "Volitelné: pro spouštění a zastavení služby, logy a trvalou konfiguraci.",
@@ -1121,116 +1197,14 @@ impl Harbor {
                 });
         }
     }
-    fn overview(&mut self, ui: &mut egui::Ui, p: Palette) {
-        let Some(s) = self.session.snapshot.clone() else {
-            ui.label("Připojte server v Připojení, nebo otevřete označené demo.");
-            if ui.button("Přejít na Připojení →").clicked() {
-                self.page = CONNECTION;
-            }
-            return;
-        };
-        egui::ScrollArea::vertical()
-            .id_salt("overview")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let rate = self
-                    .session
-                    .qps
-                    .map(|q| format!("{q:.1}"))
-                    .unwrap_or_else(|| "měřím…".into());
-                let uptime = format!("{} d {:02} h", s.uptime / 86400, s.uptime / 3600 % 24);
-                let connections = format!("{} / {}", s.connections, s.max_connections);
-                let bytes = bytes_label(s.bytes());
-                if self.theme == ThemeId::Nocturne {
-                    ui.columns(2, |cols| {
-                        metric(
-                            &mut cols[0],
-                            Palette {
-                                surface: p.tint,
-                                ..p
-                            },
-                            "AKTUÁLNÍ PROVOZ • dotazů/s",
-                            &rate,
-                            40.0,
-                        );
-                        metric(&mut cols[1], p, "AKTIVNÍ SPOJENÍ", &connections, 30.0);
-                    });
-                } else {
-                    ui.columns(4, |cols| {
-                        for (column, (label, value)) in cols.iter_mut().zip([
-                            ("DOSTUPNOST", &uptime),
-                            ("DOTAZY ZA SEKUNDU", &rate),
-                            ("AKTIVNÍ SPOJENÍ", &connections),
-                            ("VELIKOST DATABÁZÍ", &bytes),
-                        ]) {
-                            metric(column, p, label, value, 26.0);
-                        }
-                    });
-                }
-                ui.add_space(8.0);
-                card(ui, p, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.heading("Provoz serveru");
-                    ui.label(
-                        RichText::new("Dotazy klientů za sekundu • bez dotazů Harboru • od připojení • nejvýše 120 vzorků")
-                            .color(p.muted),
-                    );
-                    chart(
-                        ui,
-                        &self.session.history.iter().copied().collect::<Vec<_>>(),
-                        p,
-                    );
-                });
-                if self.theme == ThemeId::Nocturne {
-                    ui.columns(2, |cols| {
-                        metric(&mut cols[0], p, "DOSTUPNOST", &uptime, 26.0);
-                        metric(&mut cols[1], p, "DATABÁZE", &bytes, 26.0);
-                    });
-                }
-                card(ui, p, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.heading("Informace o instanci");
-                    egui::Grid::new("instance").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
-                        let mut row = |label: &str, value: String| {
-                            ui.label(RichText::new(label).color(p.muted));
-                            ui.label(value);
-                            ui.end_row();
-                        };
-                        row("MariaDB", safe_text(&s.version));
-                        row("Časové pásmo", safe_text(&s.timezone));
-                        row("Operační systém", "Nezjištěno".into());
-                        if let Some(profile) = &self.session.profile {
-                            row(
-                                "Účet",
-                                format!(
-                                    "{} • {}",
-                                    safe_text(&profile.user),
-                                    if s.demo { "DEMO bez spojení" } else { profile.security_label() }
-                                ),
-                            );
-                        }
-                        row("Databáze", format!("{} viditelných", s.databases.len()));
-                        row("Dlouhé dotazy", format!("{} běží alespoň 30 s", s.long_queries()));
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Aktivní spojení →").clicked() {
-                            self.page = PROCESSES;
-                        }
-                        if ui.button("Spustit Doktora →").clicked() {
-                            self.page = HEALTH;
-                        }
-                    });
-                });
-                for notice in &s.notices {
-                    ui.label(RichText::new(safe_text(notice)).small().color(p.muted));
-                }
-            });
-    }
     fn databases(&mut self, ui: &mut egui::Ui, p: Palette) {
         toolbar(ui, |ui| {
             search(ui, &mut self.filters[DATABASES]);
             ui.checkbox(&mut self.system, "Systémové databáze");
-            if ui.button("+ Vytvořit databázi").clicked() {
+            if ui
+                .add_enabled(self.can_write(), p.action("+ Vytvořit databázi"))
+                .clicked()
+            {
                 self.draft = Some(Draft::CreateDatabase);
             }
         });
@@ -1252,15 +1226,17 @@ impl Harbor {
             |app, ui| {
                 panel_frame(p).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
-                    ui.label(RichText::new(format!("{} databází", databases.len())).color(p.muted));
+                    ui.label(
+                        RichText::new(format!("Databáze: {}", databases.len())).color(p.muted),
+                    );
                     let selected = databases
                         .iter()
                         .position(|d| app.selected_db.as_ref() == Some(&d.name));
                     if let Some(i) = data_table(
                         ui,
                         "databases",
-                        &["NÁZEV", "TABULKY", "VELIKOST", "KOLACE"],
-                        &[Some(170.0), Some(72.0), Some(96.0), None],
+                        &["NÁZEV", "OBJEKTY", "VELIKOST", "KOLACE"],
+                        &[Some(132.0), Some(72.0), Some(88.0), Some(168.0)],
                         databases.len(),
                         selected,
                         None,
@@ -1269,16 +1245,12 @@ impl Harbor {
                             match col {
                                 0 => cell(ui, &d.name),
                                 1 => cell(ui, &d.tables.to_string()),
-                                2 => cell(ui, &bytes_label(d.bytes)),
+                                2 => cell(ui, &human_bytes(d.bytes)),
                                 _ => cell(ui, &d.collation),
                             }
                         },
                     ) {
-                        let name = databases[i].name.clone();
-                        if app.session.request(Operation::Tables(name.clone())) {
-                            app.selected_db = Some(name);
-                            app.selected_table = None;
-                        }
+                        app.select_database(databases[i].name.clone());
                     }
                 });
             },
@@ -1286,7 +1258,13 @@ impl Harbor {
         );
     }
     fn database_detail(&mut self, ui: &mut egui::Ui, p: Palette) {
-        let Some(name) = self.selected_db.clone() else {
+        let Some(name) = self.selected_db.clone().filter(|name| {
+            self.session.snapshot.as_ref().is_some_and(|s| {
+                s.databases
+                    .iter()
+                    .any(|d| d.name == *name && self.database_visible(d))
+            })
+        }) else {
             empty_detail(ui, p, "Vyberte databázi v seznamu.");
             return;
         };
@@ -1297,10 +1275,25 @@ impl Harbor {
             "database_detail",
             |app, ui| {
                 ui.heading(safe_text(&name));
+                if ui.button("SQL konzole").clicked() {
+                    app.open_sql(name.clone(), "SELECT ".to_string());
+                }
                 if ui
                     .add_enabled(
-                        !Database::system_name(&name),
-                        egui::Button::new("Smazat databázi…"),
+                        !Database::system_name(&name)
+                            && app.session.snapshot.as_ref().is_some_and(|s| !s.demo),
+                        egui::Button::new("Zálohovat…"),
+                    )
+                    .clicked()
+                {
+                    app.backup_selection = BTreeSet::from([name.clone()]);
+                    app.backup_form_open = true;
+                    app.page = BACKUPS;
+                }
+                if ui
+                    .add_enabled(
+                        !Database::system_name(&name) && app.can_write(),
+                        p.danger("Smazat databázi…"),
                     )
                     .clicked()
                 {
@@ -1309,9 +1302,32 @@ impl Harbor {
             },
             |app, ui| {
                 let Some(detail) = detail else {
-                    ui.label("Načítám podrobnosti…");
+                    ui.label(if app.session.error.is_some() {
+                        "Detail se nepodařilo načíst. Opakujte pomocí F5."
+                    } else {
+                        "Načítám podrobnosti…"
+                    });
                     return;
                 };
+                if let Some(table)=app.selected_table.clone() {
+                    if ui.button("← Všechny tabulky a pohledy").clicked() {
+                        app.selected_table=None;
+                    } else {
+                        if let Some(info)=detail.tables.iter().find(|t|t.name==table) {
+                            if !info.view() {
+                                ui.label(RichText::new(format!(
+                                    "{}  ·  ≈ {} řádků  ·  {}  ·  nevyužito {}",
+                                    safe_text(&info.engine),info.rows,human_bytes(info.bytes()),human_bytes(info.free_bytes)
+                                )).color(p.muted));
+                            }
+                            for warning in info.warnings() {ui.colored_label(p.warn,safe_text(warning));}
+                            app.table_section(ui,p,&detail.name,&table);
+                        } else {
+                            ui.label("Tabulka už není v seznamu. Vraťte se k přehledu nebo obnovte údaje klávesou F5.");
+                        }
+                        return;
+                    }
+                }
                 ui.label(format!(
                     "Kolace {} • {} tabulek • {} pohledů • {} procedur • {} triggerů • {} událostí",
                     safe_text(&detail.collation),
@@ -1331,18 +1347,32 @@ impl Harbor {
                     ui.label(RichText::new(format!("⚠ {}", safe_text(&warning))).color(p.warn));
                 }
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong("Tabulky");
-                    ui.label(RichText::new("řadit:").color(p.muted));
-                    for (sort, label) in [
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.workspace.table_filter)
+                            .desired_width(175.)
+                            .margin(6.)
+                            .hint_text("Filtrovat tabulky…"),
+                    );
+                    ui.label(RichText::new("Řadit:").color(p.muted));
+                    let sorts = [
                         (TableSort::Size, "velikost"),
                         (TableSort::Rows, "řádky"),
                         (TableSort::Free, "nevyužito"),
                         (TableSort::Name, "název"),
-                    ] {
-                        ui.radio_value(&mut app.table_sort, sort, label);
-                    }
+                    ];
+                    egui::ComboBox::from_id_salt("table-sort")
+                        .selected_text(sorts.iter().find(|(v, _)| *v == app.table_sort).unwrap().1)
+                        .show_ui(ui, |ui| {
+                            for (value, label) in sorts {
+                                ui.selectable_value(&mut app.table_sort, value, label);
+                            }
+                        });
                 });
-                let mut tables: Vec<&TableInfo> = detail.tables.iter().collect();
+                let mut tables: Vec<&TableInfo> = detail
+                    .tables
+                    .iter()
+                    .filter(|t| matches_filter(&app.workspace.table_filter, &[&t.name, &t.engine]))
+                    .collect();
                 sort_tables(&mut tables, app.table_sort);
                 let selected = tables
                     .iter()
@@ -1359,16 +1389,16 @@ impl Harbor {
                         "UPOZORNĚNÍ",
                     ],
                     &[
-                        Some(170.0),
+                        Some(143.0),
                         Some(62.0),
-                        Some(70.0),
+                        Some(86.0),
                         Some(76.0),
                         Some(76.0),
                         None,
                     ],
                     tables.len(),
                     selected,
-                    Some(260.0),
+                    Some((ui.ctx().screen_rect().height()-430.).max(170.)),
                     |ui, row, col| {
                         let t = tables[row];
                         match (col, t.view()) {
@@ -1398,10 +1428,6 @@ impl Harbor {
                         app.selected_table = Some(table);
                     }
                 }
-                if let Some(table) = app.selected_table.clone() {
-                    ui.add_space(10.0);
-                    app.table_section(ui, p, &detail.name, &table);
-                }
             },
         );
     }
@@ -1418,11 +1444,28 @@ impl Harbor {
             .any(|t| t.name == table && t.view());
         // Section header with the table's actions first, structure below.
         ui.horizontal_wrapped(|ui| {
-            ui.heading(format!("Tabulka {}", safe_text(table)));
+            ui.heading(format!(
+                "{} {}",
+                if view { "Pohled" } else { "Tabulka" },
+                safe_text(table)
+            ));
+            if ui
+                .add(p.action("Náhled v SQL"))
+                .on_hover_text("Připraví SELECT s limitem 100 řádků, bez spuštění.")
+                .clicked()
+            {
+                match (identifier(database), identifier(table)) {
+                    (Ok(db), Ok(name)) => self.open_sql(
+                        database.into(),
+                        format!("SELECT * FROM {db}.{name} LIMIT 100"),
+                    ),
+                    _ => self.message = "Název nelze bezpečně použít v SQL.".into(),
+                }
+            }
             if !view {
                 for action in Maintenance::ALL {
                     if ui
-                        .button(action.keyword())
+                        .add_enabled(self.can_write(), egui::Button::new(action.keyword()))
                         .on_hover_text(action.description())
                         .clicked()
                     {
@@ -1449,33 +1492,50 @@ impl Harbor {
                 });
         }
         let Some(detail) = detail else {
-            ui.label("Načítám strukturu…");
+            ui.label(if self.session.error.is_some() {
+                "Strukturu se nepodařilo načíst. Opakujte pomocí F5."
+            } else {
+                "Načítám strukturu…"
+            });
             return;
         };
         ui.strong("Sloupce");
-        egui::Grid::new("columns")
-            .striped(true)
-            .min_row_height(24.0)
-            .show(ui, |ui| {
-                for h in ["SLOUPEC", "TYP", "NULL", "VÝCHOZÍ", "KLÍČ", "EXTRA"] {
-                    ui.label(RichText::new(h).small().color(p.muted));
-                }
-                ui.end_row();
-                for c in &detail.columns {
-                    ui.label(safe_text(&c.name));
-                    ui.monospace(safe_text(&c.column_type));
-                    ui.label(if c.nullable { "ano" } else { "ne" });
-                    ui.label(
-                        c.default
-                            .as_deref()
-                            .map(safe_text)
-                            .unwrap_or_else(|| "—".into()),
-                    );
-                    ui.label(safe_text(&c.key));
-                    ui.label(safe_text(&c.extra));
-                    ui.end_row();
-                }
-            });
+        data_table(
+            ui,
+            "column-grid",
+            &["SLOUPEC", "TYP", "NULL", "VÝCHOZÍ", "KLÍČ", "EXTRA"],
+            &[
+                Some(100.),
+                Some(132.),
+                Some(50.),
+                Some(74.),
+                Some(54.),
+                Some(112.),
+            ],
+            detail.columns.len(),
+            None,
+            Some((ui.available_height() - 180.).clamp(160., 320.)),
+            |ui, row, col| {
+                let c = &detail.columns[row];
+                cell(
+                    ui,
+                    match col {
+                        0 => &c.name,
+                        1 => &c.column_type,
+                        2 => {
+                            if c.nullable {
+                                "ano"
+                            } else {
+                                "ne"
+                            }
+                        }
+                        3 => c.default.as_deref().unwrap_or("—"),
+                        4 => &c.key,
+                        _ => &c.extra,
+                    },
+                );
+            },
+        );
         if !detail.indexes.is_empty() {
             ui.strong("Indexy");
             for index in &detail.indexes {
@@ -1506,16 +1566,32 @@ impl Harbor {
         egui::CollapsingHeader::new("Definice (SHOW CREATE)")
             .id_salt("ddl")
             .show(ui, |ui| {
-                ui.monospace(safe_text(&detail.create_sql));
+                if ui.button("Kopírovat definici").clicked() {
+                    ui.ctx().copy_text(detail.create_sql.clone());
+                }
+                ui.monospace(
+                    detail
+                        .create_sql
+                        .lines()
+                        .map(safe_text)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
             });
     }
     fn accounts(&mut self, ui: &mut egui::Ui, p: Palette) {
         toolbar(ui, |ui| {
             search(ui, &mut self.filters[ACCOUNTS]);
-            if ui.button("+ Vytvořit účet").clicked() {
+            if ui
+                .add_enabled(self.can_write(), p.action("+ Vytvořit účet"))
+                .clicked()
+            {
                 self.draft = Some(Draft::CreateAccount);
             }
-            if ui.button("+ Vytvořit roli").clicked() {
+            if ui
+                .add_enabled(self.can_write(), egui::Button::new("+ Vytvořit roli"))
+                .clicked()
+            {
                 self.draft = Some(Draft::CreateRole);
             }
         });
@@ -1574,7 +1650,11 @@ impl Harbor {
         );
     }
     fn account_detail(&mut self, ui: &mut egui::Ui, p: Palette) {
-        let Some(account) = self.selected_account.clone() else {
+        let Some(account) = self
+            .selected_account
+            .clone()
+            .filter(|a| self.account_visible(a))
+        else {
             empty_detail(ui, p, "Vyberte účet nebo roli v seznamu.");
             return;
         };
@@ -1591,6 +1671,7 @@ impl Harbor {
             "account_detail",
             |app, ui| {
                 ui.heading(safe_text(&account.label()));
+                if !app.can_write() {ui.disable();}
                 if ui.button("Oprávnění…").clicked() {
                     let fixed = header_detail
                         .as_ref()
@@ -1644,7 +1725,7 @@ impl Harbor {
                     ui.label("Načítám oprávnění…");
                     return;
                 };
-                egui::Grid::new("account_props").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                detail_grid(ui,"account_props").show(ui, |ui| {
                     let mut row = |label: &str, value: String| {
                         ui.label(RichText::new(label).color(p.muted));
                         ui.label(value);
@@ -1748,11 +1829,14 @@ impl Harbor {
     fn processes(&mut self, ui: &mut egui::Ui, p: Palette) {
         let mut locks = self.locks_view;
         toolbar(ui, |ui| {
-            ui.radio_value(&mut locks, false, "Spojení");
-            ui.radio_value(&mut locks, true, "Transakce a zámky");
+            ui.selectable_value(&mut locks, false, emphasis("Spojení"));
+            ui.selectable_value(&mut locks, true, emphasis("Transakce a zámky"));
             ui.separator();
             search(ui, &mut self.filters[PROCESSES]);
-            ui.checkbox(&mut self.long_only, "Jen dotazy běžící přes 30 s");
+            if !locks {
+                ui.checkbox(&mut self.workspace.running_only, "Běžící dotazy");
+                ui.checkbox(&mut self.long_only, "Od 30 s");
+            }
         });
         if locks != self.locks_view {
             self.locks_view = locks;
@@ -1762,25 +1846,32 @@ impl Harbor {
             self.locks_view(ui, p);
             return;
         }
-        let processes: Vec<Process> = self
+        let mut processes: Vec<Process> = self
             .session
             .snapshot
             .as_deref()
             .map(|s| {
                 s.processes
                     .iter()
-                    .filter(|p| self.process_visible(p))
+                    .filter(|p| self.process_visible(p) && p.id != s.source)
                     .cloned()
                     .collect()
             })
             .unwrap_or_default();
+        processes.sort_by_key(|x| (!x.running_query(), std::cmp::Reverse(x.seconds), x.id));
         self.split(
             ui,
             "processes_split",
             |app, ui| {
                 panel_frame(p).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
-                    ui.label(RichText::new(format!("{} spojení", processes.len())).color(p.muted));
+                    ui.label(
+                        RichText::new(format!(
+                            "Spojení: {}  ·  bez monitoru Harbor  ·  nejdelší dotazy první",
+                            processes.len()
+                        ))
+                        .color(p.muted),
+                    );
                     let selected = processes
                         .iter()
                         .position(|x| app.selected_process.as_ref().map(|s| s.id) == Some(x.id));
@@ -1805,6 +1896,9 @@ impl Harbor {
                                 0 => cell(ui, &x.id.to_string()),
                                 1 => cell(ui, &x.user),
                                 2 => cell(ui, &x.database),
+                                3 if x.long_query() => {
+                                    ui.label(emphasis(format!("{} s", x.seconds)).color(p.warn));
+                                }
                                 3 => cell(ui, &format!("{} s", x.seconds)),
                                 4 => cell(ui, &x.command),
                                 _ => cell(ui, &x.state),
@@ -1812,12 +1906,29 @@ impl Harbor {
                         },
                     ) {
                         app.selected_process = Some(processes[i].clone());
+                        app.selected_trx=Some(processes[i].id);
                     }
                 });
             },
             |app, ui| {
-                let Some(process) = app.selected_process.clone() else {
-                    empty_detail(ui, p, "Vyberte spojení v seznamu.");
+                let Some(process) = app
+                    .selected_process
+                    .clone()
+                    .filter(|x| processes.iter().any(|p| p.id == x.id))
+                else {
+                    if let Some(id)=app.selected_trx.filter(|_|app.selected_process.is_none()) {
+                        empty_detail(ui,p,&format!("Spojení #{id} již není viditelné. Mohlo skončit nebo se změnila oprávnění."));
+                        return;
+                    }
+                    empty_detail(
+                        ui,
+                        p,
+                        if processes.is_empty() {
+                            "Žádná viditelná spojení pro tento výběr."
+                        } else {
+                            "Vyberte spojení v seznamu nebo šipkami."
+                        },
+                    );
                     return;
                 };
                 app.detail_pane(
@@ -1828,8 +1939,8 @@ impl Harbor {
                         ui.heading(format!("Spojení #{}", process.id));
                         if ui
                             .add_enabled(
-                                process.running_query(),
-                                egui::Button::new("Ukončit dotaz…"),
+                                app.can_write() && process.running_query() && process.query_id != 0,
+                                p.danger("Ukončit dotaz…"),
                             )
                             .clicked()
                         {
@@ -1837,22 +1948,48 @@ impl Harbor {
                                 target: process.clone(),
                             });
                         }
-                        if ui.button("Ukončit spojení…").clicked() {
+                        if ui
+                            .add_enabled(app.can_write(), p.danger("Ukončit spojení…"))
+                            .clicked()
+                        {
                             app.confirm(Change::KillConnection {
                                 target: process.clone(),
                             });
                         }
                     },
-                    |_, ui| {
+                    |app, ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            badge(
+                                ui,
+                                p,
+                                &safe_text(&process.command),
+                                if process.long_query() {
+                                    p.warn
+                                } else {
+                                    p.accent
+                                },
+                            );
+                            ui.label(emphasis(format!("{} s", process.seconds)));
+                            if process.query_id != 0 {
+                                ui.monospace(format!("QUERY_ID {}", process.query_id));
+                            }
+                        });
                         ui.label(format!(
-                            "{}@{} • {} • {} • {} s • {}",
+                            "{}@{} • {} • {}",
                             safe_text(&process.user),
                             safe_text(&process.host),
                             safe_text(&process.database),
-                            safe_text(&process.command),
-                            process.seconds,
                             safe_text(&process.state)
                         ));
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Zámky spojení").clicked() {
+                                app.open_thread(Some(process.id), true);
+                            }
+                            if !process.query.is_empty() && ui.button("Kopírovat dotaz").clicked()
+                            {
+                                ui.ctx().copy_text(process.query.clone());
+                            }
+                        });
                         ui.monospace(if process.query.is_empty() {
                             "(žádný běžící dotaz)".into()
                         } else {
@@ -1873,11 +2010,7 @@ impl Harbor {
             }
         });
         let Some(all) = self.session.variables.clone() else {
-            ui.label(if self.session.snapshot.is_some() {
-                "Načítám proměnné…"
-            } else {
-                "Nejprve se připojte k serveru."
-            });
+            ui.label(self.detail_status("Načítám proměnné…"));
             return;
         };
         let visible: Vec<Variable> = all
@@ -1924,7 +2057,7 @@ impl Harbor {
                 let Some(variable) = app
                     .selected_variable
                     .as_ref()
-                    .and_then(|name| all.iter().find(|v| &v.name == name))
+                    .and_then(|name| visible.iter().find(|v| &v.name == name))
                     .cloned()
                 else {
                     empty_detail(ui, p, "Vyberte proměnnou v seznamu.");
@@ -1937,7 +2070,7 @@ impl Harbor {
                     |app, ui| {
                         ui.heading(safe_text(&variable.name));
                         if ui
-                            .add_enabled(variable.settable(), egui::Button::new("Změnit za běhu…"))
+                            .add_enabled(app.can_write() && variable.settable(), egui::Button::new("Změnit za běhu…"))
                             .clicked()
                         {
                             app.variable_value = variable.value.clone();
@@ -1945,7 +2078,7 @@ impl Harbor {
                         }
                         if ui
                             .add_enabled(
-                                app.session.host.is_some(),
+                                app.can_write() && app.session.host.is_some(),
                                 egui::Button::new("Uložit do konfigurace…"),
                             )
                             .on_disabled_hover_text("Nastavte v profilu přístup k serveru.")
@@ -1969,7 +2102,7 @@ impl Harbor {
                             ui.label(RichText::new(safe_text(&variable.comment)).color(p.muted));
                         }
                         ui.add_space(6.0);
-                        egui::Grid::new("variable").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                        detail_grid(ui,"variable").show(ui, |ui| {
                             let mut row = |label: &str, value: String| {
                                 ui.label(RichText::new(label).color(p.muted));
                                 ui.label(value);
@@ -2021,9 +2154,11 @@ impl Harbor {
     fn health(&mut self, ui: &mut egui::Ui, p: Palette) {
         let findings = self.session.health.clone();
         toolbar(ui, |ui| {
-            if ui.button("Spustit kontrolu").clicked() {
+            if ui.add(p.action("Spustit kontrolu")).clicked() {
                 self.session.request(Operation::Health);
             }
+            search(ui, &mut self.filters[HEALTH]);
+            ui.checkbox(&mut self.workspace.alerts_only, "Skrýt informace");
             match &findings {
                 Some((at, list)) => {
                     let count = |s: Severity| list.iter().filter(|f| f.severity == s).count();
@@ -2036,11 +2171,7 @@ impl Harbor {
                     ));
                 }
                 None => {
-                    ui.label(if self.session.snapshot.is_some() {
-                        "Probíhá kontrola…"
-                    } else {
-                        "Nejprve se připojte k serveru."
-                    });
+                    ui.label(self.detail_status("Probíhá kontrola…"));
                 }
             }
             ui.label(
@@ -2048,10 +2179,21 @@ impl Harbor {
                     .color(p.muted),
             );
         });
-        let Some((_, findings)) = findings else {
+        let Some((_, mut findings)) = findings else {
             return;
         };
-        if self.selected_finding.is_none() {
+        let total = findings.len();
+        findings.retain(|f| {
+            (!self.workspace.alerts_only || f.severity != Severity::Info)
+                && matches_filter(
+                    &self.filters[HEALTH],
+                    &[&f.title, &f.detail, &f.recommendation],
+                )
+        });
+        if !findings
+            .iter()
+            .any(|f| self.selected_finding.as_ref() == Some(&f.title))
+        {
             self.selected_finding = findings.first().map(|f| f.title.clone());
         }
         self.split(
@@ -2060,7 +2202,7 @@ impl Harbor {
             |app, ui| {
                 panel_frame(p).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
-                    if findings.is_empty() {
+                    if total == 0 {
                         ui.label("Bez nálezů: žádné kontrolované pravidlo nehlásí problém.");
                     }
                     let selected = findings
@@ -2078,9 +2220,7 @@ impl Harbor {
                             let f = &findings[row];
                             if col == 0 {
                                 ui.label(
-                                    RichText::new(f.severity.label())
-                                        .strong()
-                                        .color(p.severity(f.severity)),
+                                    emphasis(f.severity.label()).color(p.severity(f.severity)),
                                 );
                             } else {
                                 cell(ui, &f.title);
@@ -2112,11 +2252,31 @@ impl Harbor {
                         );
                         ui.heading(safe_text(&finding.title));
                     },
-                    |_, ui| {
+                    |app, ui| {
                         ui.label(safe_text(&finding.detail));
                         ui.add_space(8.0);
-                        ui.strong("Doporučení");
+                        ui.label(emphasis("Doporučení"));
                         ui.label(safe_text(&finding.recommendation));
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Spojení a zámky").clicked() {
+                                app.open_thread(None, false);
+                            }
+                            if ui.button("Proměnné").clicked() {
+                                app.page = VARIABLES;
+                            }
+                            if ui.button("Databáze").clicked() {
+                                app.page = DATABASES;
+                            }
+                            if ui.button("Kopírovat nález").clicked() {
+                                ui.ctx().copy_text(format!(
+                                    "{}\n{}\n{}",
+                                    safe_text(&finding.title),
+                                    safe_text(&finding.detail),
+                                    safe_text(&finding.recommendation)
+                                ));
+                            }
+                        });
                     },
                 );
             },
@@ -2125,6 +2285,12 @@ impl Harbor {
     /// Loads what the service page and the variables page need from the host, one
     /// request at a time (the host worker runs a single command).
     fn host_autoload(&mut self) {
+        if self.workspace.refresh_host_after_busy
+            && self.page == SERVICE
+            && !self.session.host_busy()
+        {
+            self.refresh_page();
+        }
         if self.session.host.is_none()
             || self.session.host_busy()
             || self.session.host_error.is_some()
@@ -2192,6 +2358,7 @@ impl Harbor {
                     if let Some(profile) = self.session.profile.clone() {
                         self.load_profile(profile);
                     }
+                    self.workspace.host_tab = true;
                     self.page = CONNECTION;
                 }
             });
@@ -2211,17 +2378,18 @@ impl Harbor {
             }
             if ui
                 .add_enabled(
-                    !busy && running == Some(false),
-                    egui::Button::new("▶ Spustit"),
+                    !busy && self.can_start_service() && running == Some(false),
+                    p.action("Spustit"),
                 )
+                .on_disabled_hover_text("Obnovte stav služby. Spuštění vyžaduje čerstvé potvrzení zastavené služby a profil povolující zápis.")
                 .clicked()
             {
                 self.ask = Some(Ask::Service(ServiceAction::Start));
             }
             if ui
                 .add_enabled(
-                    !busy && running == Some(true),
-                    egui::Button::new("⟳ Restartovat…"),
+                    !busy && self.can_write() && running == Some(true),
+                    p.danger("Restartovat…"),
                 )
                 .clicked()
             {
@@ -2230,8 +2398,8 @@ impl Harbor {
             }
             if ui
                 .add_enabled(
-                    !busy && running == Some(true),
-                    egui::Button::new("■ Zastavit…"),
+                    !busy && self.can_write() && running == Some(true),
+                    p.danger("Zastavit…"),
                 )
                 .clicked()
             {
@@ -2290,7 +2458,7 @@ impl Harbor {
                                     .strong()
                                     .color(color),
                                 );
-                                egui::Grid::new("service_status").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                                detail_grid(ui,"service_status").show(ui, |ui| {
                                     let mut row = |label: &str, value: String| {
                                         ui.label(RichText::new(label).color(p.muted));
                                         ui.label(value);
@@ -2307,12 +2475,9 @@ impl Harbor {
                                     ui.strong(format!("Disk s daty ({})", safe_text(&disk.mount)));
                                     let used = disk.used_percent();
                                     let fraction = used as f32 / 100.0;
+                                    ui.label(format!("Obsazeno {used} % • volno {}",human_bytes(disk.available_kib * 1024)));
                                     let bar = egui::ProgressBar::new(fraction)
-                                        .desired_width(ui.available_width().min(420.0))
-                                        .text(format!(
-                                            "{used} % • volno {}",
-                                            human_bytes(disk.available_kib * 1024)
-                                        ));
+                                        .desired_width(ui.available_width().min(420.0));
                                     ui.add(if used >= 85 {
                                         bar.fill(p.severity(Severity::Critical))
                                     } else {
@@ -2472,19 +2637,25 @@ impl Harbor {
     /// Open transactions and lock waits (Aktivní spojení → Transakce a zámky).
     fn locks_view(&mut self, ui: &mut egui::Ui, p: Palette) {
         let Some(report) = self.session.locks.clone() else {
-            ui.label("Načítám transakce a zámky…");
+            ui.label(self.detail_status("Načítám transakce a zámky…"));
             return;
         };
         for note in &report.notes {
             banner(ui, p, Severity::Info, note, None);
         }
-        if !report.waits.is_empty() {
+        if report.waits.is_empty()
+            && report.metadata_waits.is_empty()
+            && report.notes.is_empty()
+            && !self.session.stale
+        {
+            ui.label(emphasis("V posledním měření nikdo nečeká na zámek.").color(p.good));
+        } else if !report.waits.is_empty() {
             banner(
                 ui,
                 p,
                 Severity::Warning,
                 &format!(
-                    "{} dotazů čeká na zámek. Kořenové blokující spojení: {}. Ukončení kořenového spojení vrátí jeho transakci zpět a uvolní ostatní.",
+                    "Čeká na zámek: {}. Kořenové blokující spojení: {}. Ukončení spojení vrátí jeho transakci zpět a uvolní zámky.",
                     report.waits.len(),
                     report
                         .root_blockers
@@ -2514,7 +2685,26 @@ impl Harbor {
                 None,
             );
         }
-        let transactions = report.transactions.clone();
+        let mut transactions = report.transactions.clone();
+        transactions.retain(|t| {
+            matches_filter(
+                &self.filters[PROCESSES],
+                &[
+                    &format!("#{}", t.thread),
+                    &t.user,
+                    &t.database,
+                    &t.host,
+                    &t.query,
+                    &t.state,
+                ],
+            )
+        });
+        transactions.sort_by_key(|t| {
+            (
+                !report.root_blockers.contains(&t.thread),
+                std::cmp::Reverse(t.seconds),
+            )
+        });
         self.split(
             ui,
             "locks_split",
@@ -2576,14 +2766,32 @@ impl Harbor {
                     .find(|t| app.selected_trx == Some(t.thread))
                     .cloned()
                 else {
-                    empty_detail(ui, p, "Vyberte transakci v seznamu.");
+                    if let Some(id) = app.selected_trx {
+                        panel_frame(p).show(ui, |ui| {
+                            ui.heading(format!("Spojení #{id}"));
+                            ui.label(
+                                "Transakce není ve výběru. Mohla již skončit nebo chybí oprávnění.",
+                            );
+                            if ui.button("Přejít na spojení").clicked() {
+                                app.open_thread(Some(id), false);
+                            }
+                        });
+                    } else {
+                        empty_detail(ui, p, "Vyberte transakci v seznamu.");
+                    }
                     return;
                 };
-                let process = app
-                    .session
-                    .snapshot
-                    .as_ref()
-                    .and_then(|s| s.processes.iter().find(|x| x.id == t.thread).cloned());
+                let process = app.session.snapshot.as_ref().and_then(|s| {
+                    s.processes
+                        .iter()
+                        .find(|x| {
+                            x.id == t.thread
+                                && x.id != s.source
+                                && x.user == t.user
+                                && x.host == t.host
+                        })
+                        .cloned()
+                });
                 let blocks: Vec<LockWait> = report
                     .waits
                     .iter()
@@ -2602,11 +2810,17 @@ impl Harbor {
                     "transaction_detail",
                     |app, ui| {
                         ui.heading(format!("Transakce spojení #{}", t.thread));
+                        if ui.button("Detail spojení").clicked() {
+                            app.open_thread(Some(t.thread), false);
+                        }
                         if let Some(process) = &process {
                             if ui
                                 .add_enabled(
-                                    process.running_query(),
-                                    egui::Button::new("Ukončit dotaz…"),
+                                    app.can_write()
+                                        && process.running_query()
+                                        && process.query_id != 0
+                                        && t.query == process.query,
+                                    p.danger("Ukončit dotaz…"),
                                 )
                                 .clicked()
                             {
@@ -2614,50 +2828,50 @@ impl Harbor {
                                     target: process.clone(),
                                 });
                             }
-                            if ui.button("Ukončit spojení…").clicked() {
+                            if ui
+                                .add_enabled(app.can_write(), p.danger("Ukončit spojení…"))
+                                .clicked()
+                            {
                                 app.confirm(Change::KillConnection {
                                     target: process.clone(),
                                 });
                             }
                         }
                     },
-                    |_, ui| {
-                        egui::Grid::new("trx")
-                            .num_columns(2)
-                            .spacing([24.0, 6.0])
-                            .show(ui, |ui| {
-                                let mut row = |label: &str, value: String| {
-                                    ui.label(RichText::new(label).color(p.muted));
-                                    ui.label(value);
-                                    ui.end_row();
-                                };
-                                row(
-                                    "Účet",
-                                    format!("{}@{}", safe_text(&t.user), safe_text(&t.host)),
-                                );
-                                row("Databáze", safe_text(&t.database));
-                                row(
-                                    "Stav",
-                                    format!(
-                                        "{} • {}",
-                                        safe_text(&t.state),
-                                        if t.idle() {
-                                            "relace nic nedělá (transakce zůstala otevřená)"
-                                        } else {
-                                            "pracuje"
-                                        }
-                                    ),
-                                );
-                                row("Trvá", format!("{} s", t.seconds));
-                                row(
-                                    "Řádky",
-                                    format!(
-                                        "zamčeno {} • změněno {} • tabulek {}",
-                                        t.rows_locked, t.rows_modified, t.tables_locked
-                                    ),
-                                );
-                                row("Izolace", safe_text(&t.isolation));
-                            });
+                    |app, ui| {
+                        detail_grid(ui, "trx").show(ui, |ui| {
+                            let mut row = |label: &str, value: String| {
+                                ui.label(RichText::new(label).color(p.muted));
+                                ui.label(value);
+                                ui.end_row();
+                            };
+                            row(
+                                "Účet",
+                                format!("{}@{}", safe_text(&t.user), safe_text(&t.host)),
+                            );
+                            row("Databáze", safe_text(&t.database));
+                            row(
+                                "Stav",
+                                format!(
+                                    "{} • {}",
+                                    safe_text(&t.state),
+                                    if t.idle() {
+                                        "relace nic nedělá (transakce zůstala otevřená)"
+                                    } else {
+                                        "pracuje"
+                                    }
+                                ),
+                            );
+                            row("Trvá", format!("{} s", t.seconds));
+                            row(
+                                "Řádky",
+                                format!(
+                                    "zamčeno {} • změněno {} • tabulek {}",
+                                    t.rows_locked, t.rows_modified, t.tables_locked
+                                ),
+                            );
+                            row("Izolace", safe_text(&t.isolation));
+                        });
                         if !t.query.is_empty() {
                             ui.monospace(safe_text(&t.query));
                         }
@@ -2665,6 +2879,12 @@ impl Harbor {
                             ui.add_space(8.0);
                             ui.strong(format!("Blokuje {} dotazů", blocks.len()));
                             for w in &blocks {
+                                if ui
+                                    .link(format!("Otevřít čekající #{} →", w.waiting_thread))
+                                    .clicked()
+                                {
+                                    app.open_thread(Some(w.waiting_thread), true);
+                                }
                                 ui.label(format!(
                                     "#{} čeká {} s na {} ({}): {}",
                                     w.waiting_thread,
@@ -2676,6 +2896,12 @@ impl Harbor {
                             }
                         }
                         for w in &waits_for {
+                            if ui
+                                .link(format!("Otevřít blokující #{} →", w.blocking_thread))
+                                .clicked()
+                            {
+                                app.open_thread(Some(w.blocking_thread), true);
+                            }
                             ui.add_space(8.0);
                             ui.label(
                                 RichText::new(format!(
@@ -2695,6 +2921,7 @@ impl Harbor {
     fn performance_page(&mut self, ui: &mut egui::Ui, p: Palette) {
         let performance = self.session.performance.clone();
         toolbar(ui, |ui| {
+            search(ui, &mut self.filters[PERFORMANCE]);
             if ui.button("Načíst znovu").clicked() {
                 self.session.request(Operation::Performance);
                 self.session.host_slow_log = None;
@@ -2702,7 +2929,12 @@ impl Harbor {
             if let Some(perf) = &performance {
                 if !perf.slow_query_log
                     && !perf.performance_schema
-                    && ui.button("Zapnout log pomalých dotazů…").clicked()
+                    && ui
+                        .add_enabled(
+                            self.can_write(),
+                            egui::Button::new("Zapnout log pomalých dotazů…"),
+                        )
+                        .clicked()
                 {
                     if let Some(variable) = self
                         .session
@@ -2720,7 +2952,11 @@ impl Harbor {
                         self.message = "Načítám proměnné serveru; akci zopakujte.".into();
                     }
                 }
-                if perf.performance_schema && ui.button("Vynulovat statistiky…").clicked() {
+                if perf.performance_schema
+                    && ui
+                        .add_enabled(self.can_write(), p.danger("Vynulovat statistiky…"))
+                        .clicked()
+                {
                     self.confirm(Change::ResetStatementStats);
                 }
                 ui.label(
@@ -2744,14 +2980,10 @@ impl Harbor {
             }
         });
         let Some(perf) = performance else {
-            ui.label(if self.session.snapshot.is_some() {
-                "Načítám…"
-            } else {
-                "Nejprve se připojte k serveru."
-            });
+            ui.label(self.detail_status("Načítám statistiky dotazů…"));
             return;
         };
-        let statements = match &perf.source {
+        let mut statements = match &perf.source {
             Some(StatsSource::SlowLogFile(_)) => match &self.session.host_slow_log {
                 Some(stats) => stats.clone(),
                 None => {
@@ -2767,6 +2999,12 @@ impl Harbor {
             },
             _ => perf.statements.clone(),
         };
+        statements.retain(|s| {
+            matches_filter(
+                &self.filters[PERFORMANCE],
+                &[&s.query, &s.schema, s.sample.as_deref().unwrap_or("")],
+            )
+        });
         if perf.source == Some(StatsSource::Off) {
             banner(ui, p, Severity::Info, "Server nesbírá statistiky dotazů. Zapněte log pomalých dotazů (platí do restartu), nebo trvale performance_schema = ON v konfiguraci (Proměnné → Uložit do konfigurace, pak restart).", None);
             return;
@@ -2778,12 +3016,12 @@ impl Harbor {
                 panel_frame(p).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
                     ui.label(RichText::new(format!("{} tvarů dotazů, seřazeno podle celkového času", statements.len())).color(p.muted));
-                    let selected = statements.iter().position(|s| app.selected_stat.as_ref() == Some(&s.query));
+                    let selected = statements.iter().position(|s| app.stat_selected(s));
                     if let Some(i) = data_table(
                         ui,
                         "statements",
-                        &["CELKEM", "POČET", "PRŮMĚR", "DOTAZ"],
-                        &[Some(80.0), Some(70.0), Some(80.0), None],
+                        &["CELKEM", "POČET", "PRŮMĚR", "SCHÉMA", "DOTAZ"],
+                        &[Some(80.0), Some(70.0), Some(80.0),Some(110.), None],
                         statements.len(),
                         selected,
                         None,
@@ -2793,16 +3031,17 @@ impl Harbor {
                                 0 => cell(ui, &format!("{:.1} s", s.total_seconds)),
                                 1 => cell(ui, &s.count.to_string()),
                                 2 => cell(ui, &format!("{:.0} ms", s.average_ms())),
+                                3 => cell(ui,&s.schema),
                                 _ => cell(ui, &s.query),
                             }
                         },
                     ) {
-                        app.selected_stat = Some(statements[i].query.clone());
+                        app.selected_stat = Some((statements[i].schema.clone(),statements[i].query.clone()));
                     }
                 });
             },
             |app, ui| {
-                let Some(stat) = statements.iter().find(|s| app.selected_stat.as_ref() == Some(&s.query)).cloned() else {
+                let Some(stat) = statements.iter().find(|s| app.stat_selected(s)).cloned() else {
                     empty_detail(ui, p, "Vyberte dotaz v seznamu.");
                     return;
                 };
@@ -2820,15 +3059,13 @@ impl Harbor {
                             .on_disabled_hover_text("Vzorek je k dispozici jen ze slow logu a jen pro čtecí dotazy.")
                             .clicked()
                         {
-                            app.console_sql = format!("EXPLAIN {}", stat.sample.clone().unwrap_or_default());
-                            app.console_db = stat.schema.clone();
-                            app.page = CONSOLE;
+                            app.open_sql(stat.schema.clone(),format!("EXPLAIN {}",stat.sample.clone().unwrap_or_default()));
                         }
                     },
                     |_, ui| {
                         ui.monospace(safe_text(&stat.query));
                         ui.add_space(6.0);
-                        egui::Grid::new("stat").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                        detail_grid(ui,"stat").show(ui, |ui| {
                             let mut row = |label: &str, value: String| {
                                 ui.label(RichText::new(label).color(p.muted));
                                 ui.label(value);
@@ -2857,18 +3094,30 @@ impl Harbor {
             },
         );
     }
+    fn stat_selected(&self, stat: &StatementStat) -> bool {
+        self.selected_stat
+            .as_ref()
+            .is_some_and(|(schema, query)| schema == &stat.schema && query == &stat.query)
+    }
     fn replication_page(&mut self, ui: &mut egui::Ui, p: Palette) {
         toolbar(ui, |ui| {
+            search(ui, &mut self.filters[REPLICATION]);
+            if let Some(key) = self.incident_channel.as_deref() {
+                let label = if key.is_empty() {
+                    "výchozí".to_owned()
+                } else {
+                    safe_text(key)
+                };
+                if ui.button(format!("Kanál: {label}  ×")).clicked() {
+                    self.incident_channel = None;
+                }
+            }
             if ui.button("Načíst znovu").clicked() {
                 self.session.request(Operation::Replication);
             }
         });
         let Some(r) = self.session.replication.clone() else {
-            ui.label(if self.session.snapshot.is_some() {
-                "Načítám…"
-            } else {
-                "Nejprve se připojte k serveru."
-            });
+            ui.label(self.detail_status("Načítám stav replikace…"));
             return;
         };
         for note in &r.notes {
@@ -2878,7 +3127,7 @@ impl Harbor {
             card(ui, p, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.heading("Tento server");
-                egui::Grid::new("repl_server").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
+                detail_grid(ui,"repl_server").show(ui, |ui| {
                     let mut row = |label: &str, value: String| {
                         ui.label(RichText::new(label).color(p.muted));
                         ui.label(value);
@@ -2897,10 +3146,15 @@ impl Harbor {
             card(ui, p, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.heading("Replikace z jiného serveru");
-                if r.channels.is_empty() {
+                if r.channels.is_empty() && r.notes.iter().any(|n|n.contains("SLAVE MONITOR")) {
+                    ui.colored_label(p.warn,"Stav kanálů nelze potvrdit. Ověřte oprávnění REPLICA / SLAVE MONITOR.");
+                } else if r.channels.is_empty() {
                     ui.label("Server není replikou (žádné replikační spojení).");
+                } else if self.incident_channel.as_ref().is_some_and(|key|!r.channels.iter().any(|c|&c.name==key)) {
+                    ui.label("Kanál z události již není ve výsledku.");
                 }
                 for channel in &r.channels {
+                    if self.incident_channel.as_ref().is_some_and(|key|key!=&channel.name) || !matches_filter(&self.filters[REPLICATION],&[&channel.label(),&channel.master,&channel.state]) {continue;}
                     ui.horizontal_wrapped(|ui| {
                         let ok = channel.healthy();
                         ui.label(
@@ -2909,10 +3163,10 @@ impl Harbor {
                                 .color(if ok { p.accent } else { p.severity(Severity::Critical) }),
                         );
                         ui.strong(format!("Spojení {} z {}", safe_text(&channel.label()), safe_text(&channel.master)));
-                        if ui.button("Spustit").clicked() {
+                        if ui.add_enabled(self.can_write(),egui::Button::new("Spustit")).clicked() {
                             self.confirm(Change::ReplicaControl { connection: channel.name.clone(), start: true });
                         }
-                        if ui.button("Zastavit…").clicked() {
+                        if ui.add_enabled(self.can_write(),p.danger("Zastavit…")).clicked() {
                             self.confirm(Change::ReplicaControl { connection: channel.name.clone(), start: false });
                         }
                     });
@@ -2953,9 +3207,9 @@ impl Harbor {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.heading("Binární logy");
-                    let selected = self.selected_binlog.clone().filter(|b| r.binlogs.iter().any(|l| &l.name == b));
+                    let selected = self.selected_binlog.clone().filter(|b| r.binlogs.iter().any(|l| &l.name == b && matches_filter(&self.filters[REPLICATION], &[b])));
                     if ui
-                        .add_enabled(selected.is_some(), egui::Button::new("Smazat starší než vybraný…"))
+                        .add_enabled(self.can_write() && selected.is_some(), p.danger("Smazat starší než vybraný…"))
                         .clicked()
                     {
                         if let Some(to) = selected {
@@ -2973,7 +3227,7 @@ impl Harbor {
                     human_bytes(r.binlog_bytes()),
                     if r.expire_seconds > 0.0 { format!("po {:.1} dnech", r.expire_seconds / 86_400.0) } else { "VYPNUTÉ".into() }
                 ));
-                let logs = r.binlogs.clone();
+                let logs:Vec<_> = r.binlogs.iter().filter(|l|matches_filter(&self.filters[REPLICATION], &[&l.name])).collect();
                 let selected = logs.iter().position(|l| self.selected_binlog.as_ref() == Some(&l.name));
                 if let Some(i) = data_table(ui, "binlogs", &["SOUBOR", "VELIKOST"], &[Some(240.0), None], logs.len(), selected, Some(260.0), |ui, row, col| {
                     let l = &logs[row];
@@ -2984,6 +3238,16 @@ impl Harbor {
             });
         });
     }
+    fn open_sql(&mut self, database: String, statement: String) {
+        if !matches!(self.console_sql.trim(), "" | "SELECT")
+            && self.workspace.previous_sql.is_none()
+        {
+            self.workspace.previous_sql = Some((self.console_db.clone(), self.console_sql.clone()));
+        }
+        self.console_db = database;
+        self.console_sql = statement;
+        self.page = CONSOLE;
+    }
     fn console_page(&mut self, ui: &mut egui::Ui, p: Palette) {
         let databases: Vec<String> = self
             .session
@@ -2992,7 +3256,11 @@ impl Harbor {
             .map(|s| s.databases.iter().map(|d| d.name.clone()).collect())
             .unwrap_or_default();
         let running = self.session.console.as_ref().is_some_and(|c| c.running());
-        let mut run = false;
+        let ready =
+            !running && !self.session.stale && !self.restoring() && self.session.snapshot.is_some();
+        let mut run = !self.dialog_open()
+            && ready
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
         toolbar(ui, |ui| {
             egui::ComboBox::from_id_salt("console_db")
                 .selected_text(if self.console_db.is_empty() {
@@ -3007,23 +3275,25 @@ impl Harbor {
                     }
                 });
             if ui
-                .add_enabled(
-                    !running && self.session.snapshot.is_some(),
-                    egui::Button::new("▶ Spustit (Ctrl+Enter)"),
-                )
+                .add_enabled(ready, p.action("Spustit   Ctrl+Enter"))
                 .clicked()
             {
                 run = true;
             }
-            if ui
-                .add_enabled(running, egui::Button::new("■ Zrušit"))
-                .clicked()
+            if running
+                && ui
+                    .add_enabled(running, egui::Button::new("■ Zrušit"))
+                    .clicked()
             {
                 if let Some(job) = &self.session.console {
                     job.cancel();
                 }
             }
             let history = self.session.console_history.clone();
+            if self.workspace.previous_sql.is_some() && ui.button("Vrátit rozepsaný SQL").clicked()
+            {
+                (self.console_db, self.console_sql) = self.workspace.previous_sql.take().unwrap();
+            }
             egui::ComboBox::from_id_salt("console_history")
                 .selected_text("Historie")
                 .show_ui(ui, |ui| {
@@ -3043,21 +3313,24 @@ impl Harbor {
                 RichText::new(if self.session.read_only() {
                     "profil jen pro čtení: zápisy zakázané"
                 } else {
-                    "čtení v transakci READ ONLY, max. 1000 řádků a 60 s; zápis po potvrzení"
+                    "READ ONLY · až 1 000 řádků · SELECT / WITH do 60 s"
                 })
                 .color(p.muted),
             );
         });
-        let editor = ui.add(
-            egui::TextEdit::multiline(&mut self.console_sql)
-                .code_editor()
-                .hint_text("SELECT … (jeden příkaz)")
-                .desired_rows(6)
-                .desired_width(f32::INFINITY),
-        );
-        if editor.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.ctrl) {
-            run = true;
-        }
+        egui::ScrollArea::vertical()
+            .id_salt("sql-editor")
+            .max_height((ui.available_height() * 0.36).clamp(88., 260.))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.console_sql)
+                        .code_editor()
+                        .hint_text("SELECT … (jeden příkaz)")
+                        .margin(12.)
+                        .desired_rows(6)
+                        .desired_width(f32::INFINITY),
+                );
+            });
         if run && !running {
             match self
                 .session
@@ -3070,13 +3343,34 @@ impl Harbor {
                         self.console_sql.clone(),
                     ));
                 }
-                Ok(_) => (),
+                Ok(_) => {
+                    self.write_submitted();
+                    self.filters[CONSOLE].clear();
+                    self.message.clear();
+                }
                 Err(error) => self.message = error.to_string(),
             }
         }
         ui.add_space(6.0);
         let Some(job) = self.session.console.clone() else {
-            empty_detail(ui, p, "Výsledek dotazu se zobrazí zde.");
+            panel_frame(p).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.heading("Výsledek");
+                ui.label(
+                    "Připravte jeden příkaz a spusťte ho pomocí Ctrl+Enter. Do SQL nepatří hesla.",
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for (label, sql) in [
+                        ("Verze serveru", "SELECT VERSION()"),
+                        ("Databáze", "SHOW DATABASES"),
+                        ("Stav spojení", "SHOW STATUS LIKE 'Threads%'"),
+                    ] {
+                        if ui.button(label).clicked() {
+                            self.open_sql(self.console_db.clone(), sql.to_string());
+                        }
+                    }
+                });
+            });
             return;
         };
         panel_frame(p).show(ui, |ui| {
@@ -3094,13 +3388,40 @@ impl Harbor {
                     );
                 }
                 Some(Ok(result)) => {
+                    if self.console_sql.trim().trim_end_matches(';')
+                        != job.statement.trim().trim_end_matches(';')
+                    {
+                        ui.add(
+                            egui::Label::new(
+                                emphasis(format!(
+                                    "Výsledek předchozího příkazu: {}",
+                                    safe_text(&job.statement)
+                                ))
+                                .color(p.warn),
+                            )
+                            .truncate(),
+                        );
+                    }
+                    let rows: Vec<_> = result
+                        .rows
+                        .iter()
+                        .filter(|row| {
+                            row.iter().any(|value| {
+                                matches_filter(
+                                    &self.filters[CONSOLE],
+                                    &[value.as_deref().unwrap_or("NULL")],
+                                )
+                            })
+                        })
+                        .collect();
                     ui.horizontal_wrapped(|ui| {
                         ui.label(match result.affected {
                             Some(n) => {
                                 format!("Provedeno: {n} řádků změněno • {} ms", result.elapsed_ms)
                             }
                             None => format!(
-                                "{} řádků{} • {} ms",
+                                "Řádky: {} z {}{} • {} ms",
+                                rows.len(),
                                 result.rows.len(),
                                 if result.truncated {
                                     " (zobrazeno prvních 1000)"
@@ -3111,13 +3432,15 @@ impl Harbor {
                             ),
                         });
                         if result.affected.is_none() {
+                            search(ui, &mut self.filters[CONSOLE]);
+                            ui.label("Cesta CSV");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.console_export)
-                                    .hint_text("soubor CSV")
-                                    .desired_width(260.0)
+                                    .hint_text("výsledek.csv")
+                                    .desired_width(190.0)
                                     .margin(egui::Margin::symmetric(8, 5)),
                             );
-                            if ui.button("Uložit CSV").clicked() {
+                            if ui.button("Uložit vše do CSV").clicked() {
                                 self.message =
                                     match write_private(&self.console_export, &result.csv()) {
                                         Ok(path) => format!("Uloženo do {path}."),
@@ -3146,11 +3469,26 @@ impl Harbor {
                                     "console_rows",
                                     &headers,
                                     &widths,
-                                    result.rows.len(),
+                                    rows.len(),
                                     None,
                                     None,
-                                    |ui, row, col| match &result.rows[row][col] {
-                                        Some(value) => cell(ui, value),
+                                    |ui, row, col| match &rows[row][col] {
+                                        Some(value) => {
+                                            let text = safe_text(value);
+                                            let res = ui
+                                                .add(
+                                                    egui::Label::new(&text)
+                                                        .truncate()
+                                                        .sense(egui::Sense::click()),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "{text}\nKliknutím zkopírujete hodnotu."
+                                                ));
+                                            if res.clicked() {
+                                                ui.ctx().copy_text(value.clone());
+                                                self.message = "Hodnota zkopírována.".into();
+                                            }
+                                        }
                                         None => {
                                             ui.label(
                                                 RichText::new("NULL").italics().color(p.muted),
@@ -3286,9 +3624,10 @@ impl Harbor {
             for area in [Area::Variables, Area::Accounts, Area::Schema] {
                 ui.radio_value(&mut self.compare_filter, Some(area), area.label());
             }
+            ui.label("Cesta CSV");
             ui.add(
                 egui::TextEdit::singleline(&mut self.compare_export)
-                    .hint_text("soubor CSV")
+                    .hint_text("porovnani.csv")
                     .desired_width(220.0)
                     .margin(egui::Margin::symmetric(8, 5)),
             );
@@ -3420,9 +3759,10 @@ impl Harbor {
         }
         let dir = self.settings.backup_dir();
         toolbar(ui, |ui| {
+            search(ui, &mut self.filters[BACKUPS]);
             let real = self.session.snapshot.as_ref().is_some_and(|s| !s.demo);
             if ui
-                .add_enabled(real, egui::Button::new("+ Nová záloha…"))
+                .add_enabled(real, p.action("+ Nová záloha…"))
                 .on_disabled_hover_text("Připojte skutečný server (demo nemá data).")
                 .clicked()
             {
@@ -3474,10 +3814,11 @@ impl Harbor {
                                 }
                                 let text = match &progress.result {
                                     None => format!("{} • {}", job.title, progress.phase),
-                                    Some(Ok(summary)) => summary.clone(),
+                                    Some(Ok(summary)) => format!("{} · {summary}", job.title),
                                     Some(Err(error)) => format!("{}: {error}", job.title),
                                 };
-                                let text = RichText::new(safe_text(&text));
+                                let full = safe_text(&text);
+                                let text = RichText::new(&full);
                                 ui.add(
                                     egui::Label::new(if matches!(progress.result, Some(Err(_))) {
                                         text.color(p.severity(Severity::Critical))
@@ -3485,55 +3826,74 @@ impl Harbor {
                                         text
                                     })
                                     .truncate(),
-                                );
+                                )
+                                .on_hover_text(full);
                             });
                         }
                     });
             });
             ui.add_space(8.0);
         }
-        let files = self.backups.clone();
+        let files: Vec<_> = self
+            .backups
+            .iter()
+            .filter(|f| matches_filter(&self.filters[BACKUPS], &[&f.name()]))
+            .cloned()
+            .collect();
         self.split(
             ui,
             "backups_split",
             |app, ui| {
                 panel_frame(p).show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
-                    if files.is_empty() {
+                    if app.backups.is_empty() {
                         ui.label("V adresáři zatím nejsou žádné zálohy.");
                     }
                     let selected = files
                         .iter()
                         .position(|f| app.selected_backup.as_ref() == Some(&f.path));
+                    let compact = ui.available_width() < 720.;
+                    let headers: &[&str] = if compact {
+                        &["SOUBOR", "DATABÁZE"]
+                    } else {
+                        &["SOUBOR", "VYTVOŘENO (UTC)", "VELIKOST", "DATABÁZE"]
+                    };
+                    let widths: &[Option<f32>] = if compact {
+                        &[None, Some(120.0)]
+                    } else {
+                        &[None, Some(150.0), Some(80.0), Some(108.0)]
+                    };
                     if let Some(i) = data_table(
                         ui,
                         "backups",
-                        &["SOUBOR", "VYTVOŘENO (UTC)", "VELIKOST", "DATABÁZE"],
-                        &[Some(210.0), Some(150.0), Some(80.0), None],
+                        headers,
+                        widths,
                         files.len(),
                         selected,
                         None,
                         |ui, row, col| {
                             let f = &files[row];
-                            match (col, &f.manifest) {
-                                (0, _) => cell(ui, &f.name()),
-                                (1, Ok(m)) => {
+                            let database = |manifest: &harbor_core::Manifest| {
+                                format!(
+                                    "{}{}",
+                                    manifest
+                                        .databases
+                                        .iter()
+                                        .map(|d| d.name.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", "),
+                                    if manifest.encrypted { " 🔒" } else { "" }
+                                )
+                            };
+                            match (col, compact, &f.manifest) {
+                                (0, _, _) => cell(ui, &f.name()),
+                                (1, true, Ok(m)) => cell(ui, &database(m)),
+                                (1, false, Ok(m)) => {
                                     cell(ui, &m.created_utc.replace('T', " ").replace('Z', ""))
                                 }
-                                (2, _) => cell(ui, &human_bytes(f.bytes)),
-                                (3, Ok(m)) => cell(
-                                    ui,
-                                    &format!(
-                                        "{}{}",
-                                        m.databases
-                                            .iter()
-                                            .map(|d| d.name.as_str())
-                                            .collect::<Vec<_>>()
-                                            .join(", "),
-                                        if m.encrypted { " 🔒" } else { "" }
-                                    ),
-                                ),
-                                (3, Err(_)) => {
+                                (2, false, _) => cell(ui, &human_bytes(f.bytes)),
+                                (3, false, Ok(m)) => cell(ui, &database(m)),
+                                (_, _, Err(_)) => {
                                     ui.label(RichText::new("nečitelná").color(p.warn));
                                 }
                                 _ => (),
@@ -3549,7 +3909,10 @@ impl Harbor {
         );
     }
     fn backup_detail(&mut self, ui: &mut egui::Ui, p: Palette) {
-        let Some(file) = self.selected_backup_file() else {
+        let Some(file) = self
+            .selected_backup_file()
+            .filter(|f| matches_filter(&self.filters[BACKUPS], &[&f.name()]))
+        else {
             empty_detail(ui, p, "Vyberte zálohu v seznamu.");
             return;
         };
@@ -3569,23 +3932,35 @@ impl Harbor {
                     });
                 }
                 if ui
-                    .add_enabled(manifest.is_some() && real, egui::Button::new("Obnovit…"))
+                    .add_enabled(
+                        manifest.is_some() && real,
+                        egui::Button::new("Kontrola a obnova…"),
+                    )
                     .on_disabled_hover_text("Obnovit lze do připojeného skutečného serveru.")
                     .clicked()
                 {
                     if let Some(db) = manifest.as_ref().and_then(|m| m.databases.first()) {
                         app.restore_db = db.name.clone();
-                        app.restore_target = db.name.clone();
+                        app.restore_target = format!("{}_kopie", db.name);
                         app.restore_replace = false;
                         app.restore_open = true;
                     }
                 }
-                if ui.button("Smazat soubor…").clicked() {
-                    app.ask_text.clear();
-                    app.ask = Some(Ask::DeleteBackup(file.path.clone()));
-                }
             },
             |app, ui| {
+                let delete = |app: &mut Self, ui: &mut egui::Ui| {
+                    ui.add_space(10.);
+                    ui.separator();
+                    ui.add_space(6.);
+                    ui.label(RichText::new("Soubor zálohy").color(p.muted));
+                    if ui
+                        .add_enabled(!app.session.has_pending_jobs(), p.danger("Smazat soubor…"))
+                        .clicked()
+                    {
+                        app.ask_text.clear();
+                        app.ask = Some(Ask::DeleteBackup(file.path.clone()));
+                    }
+                };
                 let Some(m) = &manifest else {
                     ui.label(
                         RichText::new(
@@ -3597,6 +3972,7 @@ impl Harbor {
                         )
                         .color(p.warn),
                     );
+                    delete(app, ui);
                     return;
                 };
                 if m.encrypted {
@@ -3607,36 +3983,33 @@ impl Harbor {
                         true,
                     );
                 }
-                egui::Grid::new("manifest")
-                    .num_columns(2)
-                    .spacing([24.0, 6.0])
-                    .show(ui, |ui| {
-                        let mut row = |label: &str, value: String| {
-                            ui.label(RichText::new(label).color(p.muted));
-                            ui.label(value);
-                            ui.end_row();
-                        };
-                        row("Vytvořena", m.created_utc.clone());
-                        row("Server", safe_text(&m.server_version));
-                        row("Profil", safe_text(&m.profile));
-                        row("Velikost", human_bytes(file.bytes));
-                        row(
-                            "Konzistence",
-                            if m.consistent {
-                                "jeden konzistentní snímek".into()
-                            } else {
-                                "netransakční tabulky mimo snímek".into()
-                            },
-                        );
-                        row(
-                            "Šifrování",
-                            if m.encrypted {
-                                "AES-256".into()
-                            } else {
-                                "ne".into()
-                            },
-                        );
-                    });
+                detail_grid(ui, "manifest").show(ui, |ui| {
+                    let mut row = |label: &str, value: String| {
+                        ui.label(RichText::new(label).color(p.muted));
+                        ui.label(value);
+                        ui.end_row();
+                    };
+                    row("Vytvořena", m.created_utc.clone());
+                    row("Server", safe_text(&m.server_version));
+                    row("Profil", safe_text(&m.profile));
+                    row("Velikost", human_bytes(file.bytes));
+                    row(
+                        "Konzistence",
+                        if m.consistent {
+                            "jeden konzistentní snímek".into()
+                        } else {
+                            "netransakční tabulky mimo snímek".into()
+                        },
+                    );
+                    row(
+                        "Šifrování",
+                        if m.encrypted {
+                            "AES-256".into()
+                        } else {
+                            "ne".into()
+                        },
+                    );
+                });
                 ui.add_space(6.0);
                 ui.strong("Databáze v záloze");
                 for db in &m.databases {
@@ -3648,9 +4021,10 @@ impl Harbor {
                         human_bytes(db.bytes)
                     ));
                 }
-                for warning in &m.warnings {
-                    ui.label(RichText::new(format!("⚠ {}", safe_text(warning))).color(p.warn));
+                for warning in m.restore_warnings() {
+                    ui.label(RichText::new(format!("⚠ {}", safe_text(&warning))).color(p.warn));
                 }
+                delete(app, ui);
             },
         );
     }
@@ -3730,7 +4104,7 @@ impl Harbor {
                 if ui.button("Spustit zálohu").clicked() {
                     match self.backup_request() {
                         Ok(spec) => {
-                            if self.session.start_job(spec) {
+                            if self.start_server_job(spec) {
                                 self.encryption.clear();
                                 self.encryption_again.clear();
                                 self.backup_form_open = false;
@@ -3782,6 +4156,13 @@ impl Harbor {
                 }
                 ui.separator();
                 ui.strong("Nový plán pro připojený profil");
+                if self.session.snapshot.as_ref().is_none_or(|s| s.demo) {
+                    ui.label("Plánování je dostupné po připojení ke skutečnému serveru s uloženým profilem.");
+                    return;
+                }
+                if let Some(profile)=self.session.profile.as_ref(){
+                    ui.label(emphasis(format!("{} · {} · {}",safe_text(&profile.name),endpoint(profile),profile.security_label())));
+                }
                 field(ui, "Kdy (daily, *-*-* 02:30, Mon..Fri 22:00)", &mut self.schedule_calendar, false);
                 ui.horizontal(|ui| {
                     ui.label("Uchovávat záloh");
@@ -3795,16 +4176,18 @@ impl Harbor {
                             let binary = schedule::current_binary().map_err(|e| e.to_string())?;
                             schedule::render_units(&s, &binary).map_err(|e| e.to_string())
                         }) {
-                            Ok(units) => Some(units),
+                            Ok(units) => {self.message.clear();Some(units)},
                             Err(message) => {
                                 self.message = message;
                                 None
                             }
                         };
                     }
-                    if ui.button("Naplánovat").clicked() {
+                    if ui.add_enabled(!self.session.stale && !self.restoring() && self.schedule_preview.is_some(),p.action("Naplánovat")).clicked() {
                         let result = self.schedule_form().and_then(|s| {
                             let binary = schedule::current_binary().map_err(|e| e.to_string())?;
+                            let current=schedule::render_units(&s,&binary).map_err(|e|e.to_string())?;
+                            if Some(&current)!=self.schedule_preview.as_ref() {return Err("Nastavení se změnilo. Vytvořte nový náhled jednotek.".into());}
                             schedule::install(&s, &binary).map_err(|e| e.to_string())
                         });
                         self.message = match result {
@@ -3814,6 +4197,7 @@ impl Harbor {
                         self.schedules = schedule::list();
                     }
                 });
+                if !self.message.is_empty(){ui.label(safe_text(&self.message));}
                 if let Some((service, timer)) = &self.schedule_preview {
                     egui::ScrollArea::vertical().id_salt("units").max_height(220.0).show(ui, |ui| {
                         ui.monospace(safe_text(service));
@@ -3831,11 +4215,24 @@ impl Harbor {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 card(ui, p, |ui| {
-                    ui.set_min_width(ui.available_width().min(720.0));
+                    ui.set_min_width(ui.available_width());
                     ui.heading("Vzhled desktopu");
-                    ui.horizontal_wrapped(|ui| {
-                        for id in ThemeId::DESKTOP {
-                            if ui.radio_value(&mut self.theme, id, id.label()).changed() {
+                    ui.columns(4,|cols| {
+                        for (ui,id) in cols.iter_mut().zip(ThemeId::DESKTOP) {
+                            let theme=Palette::new(id);
+                            let (r,response)=ui.allocate_exact_size(egui::vec2(ui.available_width(),96.),egui::Sense::click());
+                            let border=if self.theme==id || response.hovered(){p.accent}else{p.border};
+                            ui.painter().rect_filled(r,theme.radius,theme.bg);
+                            ui.painter().rect_stroke(r,theme.radius,Stroke::new(if self.theme==id{2.}else{1.},border),egui::StrokeKind::Inside);
+                            let tile=r.shrink(12.);
+                            ui.painter().rect_filled(tile.with_max_x(tile.left()+32.),5.,theme.side);
+                            crate::logo::paint(ui.painter(),egui::Rect::from_min_size(tile.min+egui::vec2(6.,7.),Vec2::splat(20.)),theme.accent);
+                            ui.painter().text(tile.left_top()+egui::vec2(44.,9.),egui::Align2::LEFT_TOP,id.label(),theme.title(17.),theme.ink);
+                            for (y,color) in [(42.,theme.accent),(56.,theme.border)] {
+                                ui.painter().rect_filled(egui::Rect::from_min_size(tile.min+egui::vec2(44.,y),egui::vec2(tile.width()-50.,6.)),3.,color);
+                            }
+                            if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                self.theme=id;
                                 self.save(move |s| s.desktop_theme = id.key().into());
                             }
                         }
@@ -3856,6 +4253,27 @@ impl Harbor {
                         slider.drag_stopped(),
                         slider.changed(),
                     );
+                    ui.colored_label(p.muted,"Automaticky se načítá přehled a seznam spojení. Zámky se obnovují při zobrazení, ostatní detaily klávesou F5.");
+                });
+                card(ui,p,|ui|{
+                    ui.set_min_width(ui.available_width());
+                    ui.heading("Klávesové zkratky");
+                    egui::Grid::new("keybindings").spacing([24.,10.]).show(ui,|ui|{
+                        for (keys,label) in [
+                            ("Ctrl+K  /  F1","Rychlý přechod na stránku, profil nebo načtený objekt"),
+                            ("Ctrl+F","Filtr aktuálního seznamu nebo výsledku SQL"),
+                            ("↑  ↓  /  PgUp  PgDn","Posun výběru v seznamu"),
+                            ("F3  /  F5","Připojení / obnovení aktuální stránky"),
+                            ("Ctrl+Enter","Připojit profil nebo spustit příkaz v SQL konzoli"),
+                            ("Alt+1 … 5","Přehled, databáze, účty, spojení, proměnné"),
+                            ("Alt+6 … 0","Doktor, služba, zálohy, připojení, nastavení"),
+                            ("Esc","Zavřít dialog nebo vymazat aktivní filtr"),
+                        ] {
+                            ui.monospace(keys);
+                            ui.label(label);
+                            ui.end_row();
+                        }
+                    });
                 });
             });
     }
@@ -3922,8 +4340,26 @@ impl Harbor {
             .profile
             .clone()
             .ok_or("Nejprve se připojte k serveru.")?;
-        if self.settings.profile(&profile.id).is_none() {
+        if profile.id.is_empty() {
             return Err("Plán potřebuje uložený profil; uložte ho v Připojení.".into());
+        }
+        if self.session.stale
+            || self.restoring()
+            || self.session.snapshot.as_ref().is_none_or(|s| s.demo)
+        {
+            return Err("Pro plán je nutné aktivní spojení se skutečným serverem.".into());
+        }
+        let saved = self
+            .store
+            .as_ref()
+            .ok_or("Úložiště není dostupné.")?
+            .load()
+            .map_err(|e| e.to_string())?;
+        let saved = saved
+            .profile(&profile.id)
+            .ok_or("Plán potřebuje uložený profil.")?;
+        if !profile.matches_saved_connection(saved) {
+            return Err(format!("Uložený profil ({}) neodpovídá připojení ({}). Zkontrolujte údaje a připojte se znovu.", endpoint(saved),endpoint(&profile)));
         }
         let file = |text: &str| {
             let text = text.trim();
@@ -3931,7 +4367,7 @@ impl Harbor {
         };
         Ok(schedule::Schedule {
             profile_id: profile.id.clone(),
-            profile_name: profile.name.clone(),
+            profile_name: saved.name.clone(),
             calendar: self.schedule_calendar.clone(),
             keep: self.schedule_keep,
             databases: self.backup_selection.iter().cloned().collect(),
@@ -3953,20 +4389,28 @@ impl Harbor {
             return;
         };
         let mut open = true;
-        egui::Window::new(format!("Obnovit ze zálohy {}", safe_text(&file.name())))
+        let p = Palette::new(self.theme);
+        egui::Window::new("Kontrola a obnova databáze")
             .id(egui::Id::new("restore"))
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(ctx.screen_rect().center())
             .collapsible(false)
+            .default_width(560.)
+            .max_height(ctx.screen_rect().height()-90.)
+            .vscroll(true)
             .open(&mut open)
             .show(ctx, |ui| {
+                ui.label(emphasis(safe_text(&file.name())));
+                if let Some(profile)=&self.session.profile {ui.label(format!("Cíl: {} · {}",safe_text(&profile.name),endpoint(profile)));}
+                for warning in manifest.restore_warnings(){ui.colored_label(p.warn,safe_text(&warning));}
+                let old_target=self.restore_target.clone();
                 ui.label("Databáze ze zálohy:");
                 for db in &manifest.databases {
                     if ui
                         .radio_value(&mut self.restore_db, db.name.clone(), safe_text(&db.name))
                         .changed()
                     {
-                        self.restore_target = db.name.clone();
+                        self.restore_target = format!("{}_kopie",db.name);
                     }
                 }
                 field(
@@ -3980,6 +4424,7 @@ impl Harbor {
                     .snapshot
                     .as_ref()
                     .is_some_and(|s| s.databases.iter().any(|d| d.name == self.restore_target));
+                if !exists || self.restore_target!=old_target {self.restore_replace=false;}
                 if exists {
                     ui.checkbox(
                         &mut self.restore_replace,
@@ -3989,32 +4434,44 @@ impl Harbor {
                 if manifest.encrypted {
                     field(ui, "Heslo zálohy", &mut self.archive_password, true);
                 }
-                if ui.button("Zkontrolovat…").clicked() {
-                    match identifier(&self.restore_target) {
-                        Err(error) => self.message = error.to_string(),
-                        Ok(_) => {
-                            self.ask_text.clear();
-                            self.ask = Some(Ask::Restore(RestoreRequest {
-                                path: file.path.clone(),
-                                encryption: self.archive_password(manifest.encrypted),
-                                database: self.restore_db.clone(),
-                                target: self.restore_target.clone(),
-                                replace: exists && self.restore_replace,
-                            }));
-                        }
+                let request=RestoreRequest{
+                    path:file.path.clone(),encryption:self.archive_password(manifest.encrypted),
+                    database:self.restore_db.clone(),target:self.restore_target.clone(),replace:exists && self.restore_replace,
+                };
+                let validation=request.validate_target();
+                if let Err(error)=&validation {ui.colored_label(p.warn,error.to_string());}
+                ui.separator();
+                ui.label("Kontrola ověří archiv a cílový server bez spuštění SQL ze zálohy. Nezaručuje úspěšnou obnovu.");
+                if self.session.read_only() {ui.colored_label(p.warn,"Profil jen pro čtení umožňuje pouze kontrolu.");}
+                let ready=validation.is_ok() && !self.session.worker.busy && !self.session.stale && !self.switch_blocked() && !self.session.has_pending_jobs();
+                ui.horizontal_wrapped(|ui|{
+                    if ui.add_enabled(ready,p.action("Zkontrolovat bez zápisu")).clicked() && self.start_server_job(JobSpec::Preflight(request.clone())) {
+                        self.restore_open=false;
+                        self.message="Kontrola obnovy spuštěna. Výsledek najdete v panelu Úlohy.".into();
                     }
+                    if ui.add_enabled(ready && self.can_write() && (!exists || request.replace), p.danger("Pokračovat k obnově…")).clicked() {
+                        self.ask_text.clear();
+                        self.ask=Some(Ask::Restore(request));
+                    }
+                });
+                if self.session.worker.busy {
+                    ui.label("Čekám na dokončení probíhající operace…");
                 }
             });
         if !open {
             self.restore_open = false;
         }
     }
+    fn can_start_service(&self) -> bool {
+        !self.restoring() && !self.switch_blocked() && self.session.can_start_service()
+    }
     fn ask_modal(&mut self, ctx: &egui::Context) {
         let Some(ask) = self.ask.clone() else {
             return;
         };
-        egui::Modal::new(egui::Id::new("ask")).show(ctx, |ui| {
-            ui.set_max_width(680.0);
+        let p = Palette::new(self.theme);
+        egui::Modal::new(egui::Id::new("ask")).frame(panel_frame(p).inner_margin(21.)).show(ctx, |ui| {
+            ui.set_width(580.);
             let (heading, lines, name, action) = match &ask {
                 Ask::Restore(r) => (
                     "Obnovit databázi ze zálohy",
@@ -4076,7 +4533,7 @@ impl Harbor {
                                 ),
                             },
                         ],
-                        (*action == ServiceAction::Stop).then_some(unit),
+                        (*action != ServiceAction::Start).then_some(unit),
                         match action {
                             ServiceAction::Start => "Spustit",
                             ServiceAction::Restart => "Restartovat",
@@ -4097,7 +4554,7 @@ impl Harbor {
                             if database.is_empty() { "—".to_string() } else { safe_text(database) }
                         ),
                         "Příkaz se provede tak, jak je napsaný; nelze ho vrátit tlačítkem Zpět:".into(),
-                        format!("    {}", safe_text(sql)),
+                        sql.lines().map(safe_text).collect::<Vec<_>>().join("\n"),
                     ],
                     None,
                     "Provést",
@@ -4132,9 +4589,31 @@ impl Harbor {
                 ),
             };
             ui.heading(heading);
-            for line in lines {
-                ui.label(line);
-            }
+            let server = !matches!(ask,Ask::DeleteBackup(_)|Ask::Unschedule(_));
+            let host = matches!(ask,Ask::Service(_)|Ask::WriteConfig(_));
+            let allowed=match &ask {
+                Ask::Service(ServiceAction::Start)=>self.can_start_service(),
+                _=>!server || (self.can_write() && !self.switch_blocked() && (host || !self.session.worker.busy) && (!matches!(ask, Ask::Restore(_)) || !self.session.has_pending_jobs())),
+            };
+            egui::ScrollArea::vertical().max_height(ctx.screen_rect().height()*0.5).show(ui,|ui| {
+                if server {
+                    if let Some(profile)=&self.session.profile {
+                        ui.label(emphasis(endpoint(profile)));
+                        if host {ui.monospace(safe_text(&profile.host.label()));}
+                    }
+                }
+                for (i,line) in lines.iter().enumerate() {
+                    if matches!(ask,Ask::ConsoleWrite(..)) && i==2 {ui.monospace(line);}
+                    else {ui.label(line);}
+                }
+                if matches!(ask,Ask::Restore(_)) {
+                    ui.colored_label(p.warn,"Obnova není atomická. Používejte jen důvěryhodné zálohy.");
+                    if let Some(manifest)=self.selected_backup_file().and_then(|f|f.manifest.ok()){
+                        for warning in manifest.restore_warnings(){ui.colored_label(p.warn,safe_text(&warning));}
+                    }
+                }
+            });
+            if !allowed {ui.colored_label(p.warn,"Akce není dostupná. Ověřte režim zápisu, stav spojení a probíhající operace.");}
             if let Some(name) = &name {
                 ui.label(
                     RichText::new(format!("Pro potvrzení napište název: {}", safe_text(name)))
@@ -4149,12 +4628,12 @@ impl Harbor {
                     self.ask = None;
                 }
                 if ui
-                    .add_enabled(unlocked, egui::Button::new(action))
+                    .add_enabled(allowed && unlocked, p.danger(action))
                     .clicked()
                 {
                     match ask {
                         Ask::Restore(request) => {
-                            if self.session.start_job(JobSpec::Restore(request)) {
+                            if self.start_server_job(JobSpec::Restore(request)) {
                                 self.ask = None;
                                 self.restore_open = false;
                             } else {
@@ -4171,7 +4650,7 @@ impl Harbor {
                         }
                         Ask::ConsoleWrite(database, sql) => {
                             match self.session.console(&database, &sql, true) {
-                                Ok(_) => self.ask = None,
+                                Ok(_) => {self.write_submitted();self.ask = None;},
                                 Err(error) => self.message = error.to_string(),
                             }
                         }
@@ -4221,10 +4700,20 @@ impl Harbor {
         matches_filter(&self.filters[ACCOUNTS], &[&a.user, &a.host, &a.plugin])
     }
     fn process_visible(&self, p: &Process) -> bool {
-        (!self.long_only || p.long_query())
+        let running = matches!(p.command.as_str(), "Query" | "Execute");
+        (!self.workspace.running_only || running)
+            && (!self.long_only || (running && p.seconds >= 30))
             && matches_filter(
                 &self.filters[PROCESSES],
-                &[&p.user, &p.host, &p.database, &p.command, &p.query],
+                &[
+                    &format!("#{}", p.id),
+                    &p.user,
+                    &p.host,
+                    &p.database,
+                    &p.command,
+                    &p.query,
+                    &p.state,
+                ],
             )
     }
     fn variable_visible(&self, v: &Variable) -> bool {
@@ -4346,7 +4835,9 @@ impl Harbor {
                         );
                         field(ui, "Nové heslo", &mut self.change_password, true);
                     }
-                    Draft::CreateRole => field(ui, "Název role", &mut self.role_name, false),
+                    Draft::CreateRole => {
+                        field(ui, "Název role", &mut self.role_name, false);
+                    }
                     Draft::RoleMembership | Draft::DefaultRole => {
                         ui.label(
                             self.selected_account
@@ -4607,6 +5098,21 @@ impl Harbor {
         }
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
+        let p = Palette::new(self.theme);
+        if self.ask.is_none()
+            && self.confirmation.is_none()
+            && self.delete_profile.is_none()
+            && !ctx.memory(|m| m.any_popup_open())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.draft = None;
+            self.privilege_editor = None;
+            self.properties_editor = None;
+            self.restore_open = false;
+            self.backup_form_open = false;
+            self.schedule_open = false;
+            self.config_variable = None;
+        }
         if let Some(draft) = self.draft {
             self.draft_window(ctx, draft);
         }
@@ -4623,56 +5129,69 @@ impl Harbor {
                 .profile(&id)
                 .map(|p| safe_text(&p.name))
                 .unwrap_or_else(|| "(už neexistuje)".into());
-            egui::Modal::new(egui::Id::new("confirm_profile_delete")).show(ctx, |ui| {
-                ui.heading("Odstranit uložený profil?");
-                ui.label(format!(
-                    "Profil „{name}“ bude odstraněn z konfigurace. Server se nemění."
-                ));
-                ui.horizontal(|ui| {
-                    let cancel = ui.button("Zrušit");
-                    if self.confirmation_focus {
-                        cancel.request_focus();
-                        self.confirmation_focus = false;
-                    }
-                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) || cancel.clicked() {
-                        self.delete_profile = None;
-                    }
-                    if ui.button("Odstranit profil").clicked() {
-                        self.confirm_delete_profile();
-                    }
+            egui::Modal::new(egui::Id::new("confirm_profile_delete"))
+                .frame(panel_frame(p).inner_margin(21.))
+                .show(ctx, |ui| {
+                    ui.set_width(440.);
+                    ui.heading("Odstranit uložený profil?");
+                    ui.label(format!(
+                        "Profil „{name}“ bude odstraněn z konfigurace. Server se nemění."
+                    ));
+                    ui.horizontal(|ui| {
+                        let cancel = ui.button("Zrušit");
+                        if self.confirmation_focus {
+                            cancel.request_focus();
+                            self.confirmation_focus = false;
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) || cancel.clicked() {
+                            self.delete_profile = None;
+                        }
+                        if ui.add(p.danger("Odstranit profil")).clicked() {
+                            self.confirm_delete_profile();
+                        }
+                    });
                 });
-            });
         }
         if let Some(change) = self.confirmation.clone() {
             let sql = preview(&change);
-            egui::Modal::new(egui::Id::new("confirm_change")).show(ctx, |ui| {
-                ui.set_max_width(720.0);
+            egui::Modal::new(egui::Id::new("confirm_change")).frame(panel_frame(p).inner_margin(21.)).show(ctx, |ui| {
+                ui.set_width(590.);
                 ui.heading("Potvrdit změnu na serveru");
-                ui.strong(
-                    self.session
-                        .profile
-                        .as_ref()
-                        .map(|p| safe_text(&p.name))
-                        .unwrap_or_else(|| "Odpojeno".into()),
-                );
+                if let Some(profile)=&self.session.profile {
+                    if self.session.snapshot.as_ref().is_some_and(|s| s.demo) {
+                        ui.label(emphasis("DEMO  ·  Simulace bez připojení k serveru").color(p.warn));
+                    } else {
+                        ui.label(emphasis(format!("{}  ·  {}",safe_text(&profile.name),endpoint(profile))));
+                    }
+                }
+                ui.separator();
                 ui.label(safe_text(&change.summary()));
-                if self.session.snapshot.as_ref().is_some_and(|s| s.demo) {
-                    ui.label("DEMO • změna pouze v paměti");
+                let valid = egui::ScrollArea::vertical().max_height(ctx.screen_rect().height()*0.32).show(ui,|ui| {
+                if let Change::KillQuery { target } | Change::KillConnection{target} = &change {
+                    ui.label(format!("{}@{}  ·  #{}  ·  {}",safe_text(&target.user),safe_text(&target.host),target.id,safe_text(&target.command)));
+                    if !target.query.is_empty(){ui.monospace(safe_text(&target.query));}
+                    if matches!(change,Change::KillConnection{..}){
+                        ui.colored_label(p.warn,"Přeruší se celé spojení. Server vrátí případnou otevřenou transakci zpět.");
+                    }
                 }
-                if let Change::KillQuery { target } = &change {
-                    ui.monospace(safe_text(&target.query));
-                }
-                let valid = match &sql {
+                match &sql {
                     Ok(sql) => {
-                        ui.label("Provede se:");
-                        ui.monospace(safe_text(sql));
+                        ui.label(emphasis("Náhled SQL"));
+                        egui::Frame::new().inner_margin(12.).corner_radius(6.).fill(p.bg).show(ui,|ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.monospace(sql.lines().map(safe_text).collect::<Vec<_>>().join("\n"));
+                        });
                         true
                     }
                     Err(error) => {
-                        ui.label(RichText::new(error.to_string()).color(Color32::RED));
+                        ui.label(RichText::new(error.to_string()).color(p.severity(Severity::Critical)));
                         false
                     }
-                };
+                }
+                }).inner;
+                let current=self.current_target(&change);
+                if !current {ui.colored_label(p.warn,"Cílové spojení nebo dotaz se změnil. Znovu otevřete detail.");}
+                if !self.can_write(){ui.colored_label(p.warn,"Zápis není povolen. Ověřte režim profilu a stav spojení.");}
                 if matches!(change, Change::Maintenance { action: Maintenance::Optimize | Maintenance::Repair, .. }) {
                     ui.label("Během údržby se data v Harboru neobnovují; velká tabulka může být po dobu operace zamčená.");
                 }
@@ -4687,6 +5206,10 @@ impl Harbor {
                     ui.text_edit_singleline(&mut self.confirm_text);
                 }
                 let unlocked = unlocked(&change, &self.confirm_text);
+                let terminate=match &change {
+                    Change::KillConnection{target}=>Some((std::time::Instant::now(),target.id)),
+                    _=>None,
+                };
                 ui.horizontal(|ui| {
                     let cancel = ui.button("Zrušit");
                     if self.confirmation_focus {
@@ -4701,12 +5224,14 @@ impl Harbor {
                             valid
                                 && unlocked
                                 && !self.session.worker.busy
-                                && self.session.snapshot.is_some(),
-                            egui::Button::new("Provést změnu"),
+                                && self.can_write() && current,
+                            p.danger("Provést změnu"),
                         )
                         .clicked()
                         && self.session.request(Operation::Apply(change))
                     {
+                        self.jobs.terminated=terminate;
+                        self.write_submitted();
                         self.confirmation = None;
                         self.confirm_text.clear();
                         self.draft = None;
@@ -4726,7 +5251,7 @@ impl eframe::App for Harbor {
 }
 impl Harbor {
     fn render(&mut self, ctx: &egui::Context) {
-        self.session.tick(self.settings.refresh_seconds);
+        self.tick();
         self.sync_server_scope();
         self.autoload();
         self.host_autoload();
@@ -4738,101 +5263,8 @@ impl Harbor {
             self.style(ctx, p);
             self.styled = Some(self.theme);
         }
-        egui::SidePanel::left("navigation")
-            .exact_width(212.0)
-            .resizable(false)
-            .frame(egui::Frame::new().fill(p.side).inner_margin(18.0))
-            .show(ctx, |ui| {
-                if self.theme == ThemeId::Original {
-                    dark_sidebar(ui.visuals_mut(), p);
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
-                    crate::logo::paint(ui.painter(), rect, p.accent);
-                    ui.add_space(4.0);
-                    ui.heading(RichText::new("Harbor").size(26.0).strong());
-                });
-                ui.small("MARIADB WORKSPACE");
-                ui.add_space(14.0);
-                ui.label(
-                    self.session
-                        .profile
-                        .as_ref()
-                        .map(|p| safe_text(&p.name))
-                        .unwrap_or_else(|| "Žádné spojení".into()),
-                );
-                ui.small(safe_text(&self.session.status));
-                ui.add_space(14.0);
-                ui.spacing_mut().item_spacing.y = 6.0;
-                for index in NAV {
-                    if ui
-                        .add_sized(
-                            [176.0, 30.0],
-                            egui::Button::new(PAGES[index]).selected(self.page == index),
-                        )
-                        .clicked()
-                    {
-                        self.page = index;
-                    }
-                }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    ui.small(format!("Harbor {}", env!("CARGO_PKG_VERSION")));
-                });
-            });
-        egui::TopBottomPanel::top("status")
-            .frame(
-                egui::Frame::new()
-                    .fill(p.surface)
-                    .inner_margin(egui::Margin::symmetric(24, 12)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        self.session
-                            .profile
-                            .as_ref()
-                            .map(|p| safe_text(&p.name))
-                            .unwrap_or_else(|| "—".into()),
-                    );
-                    ui.strong(&self.session.status);
-                    if self.session.read_only() {
-                        ui.label(
-                            RichText::new("JEN PRO ČTENÍ")
-                                .strong()
-                                .color(p.severity(Severity::Warning)),
-                        );
-                    }
-                    if self.session.worker.busy {
-                        ui.spinner();
-                    }
-                    let running: Vec<Progress> = self
-                        .session
-                        .jobs
-                        .iter()
-                        .filter(|j| !j.finished())
-                        .map(|j| j.progress())
-                        .collect();
-                    if let Some(progress) = running.first() {
-                        if ui
-                            .link(format!(
-                                "{} {} %",
-                                safe_text(&progress.phase),
-                                (progress.fraction() * 100.0) as u32
-                            ))
-                            .clicked()
-                        {
-                            self.page = BACKUPS;
-                        }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Obnovit (F5)").clicked() {
-                            self.session.request(Operation::Refresh);
-                        }
-                    });
-                });
-            });
+        self.shortcuts(ctx);
+        self.shell(ctx, p);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -4840,24 +5272,31 @@ impl Harbor {
                     .inner_margin(egui::Margin::symmetric(24, 16)),
             )
             .show(ctx, |ui| {
-                let font = if self.theme == ThemeId::Terra {
-                    FontFamily::Name("serif".into())
-                } else {
-                    FontFamily::Proportional
-                };
-                let title = if self.page == OVERVIEW && self.theme == ThemeId::Original {
-                    "Server pod kontrolou."
-                } else {
-                    PAGES[self.page]
-                };
+                if self.dialog_open() {
+                    ui.disable();
+                }
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(title).font(FontId::new(
-                        desktop(self.theme).typography.title_size.min(34.0),
-                        font,
-                    )));
-                    ui.label(RichText::new(page_subtitle(self.page)).color(p.muted));
+                    ui.label(RichText::new(PAGES[self.page]).font(p.title(27.)));
+                    if self.page == OVERVIEW {
+                        if let Some(s) = &self.session.snapshot {
+                            ui.label(
+                                RichText::new(format!(
+                                    "MariaDB {}   ·   {}",
+                                    safe_text(&s.version),
+                                    safe_text(&s.timezone)
+                                ))
+                                .color(p.muted),
+                            );
+                        }
+                    } else {
+                        ui.label(RichText::new(page_subtitle(self.page)).color(p.muted));
+                    }
                 });
-                if self.session.stale {
+                ui.add_space(4.);
+                if self.restoring() {
+                    banner(ui,p,Severity::Warning,"Probíhá obnova nebo načítání nového snímku. Zápisy jsou dočasně zablokované.",None);
+                }
+                if self.session.stale && self.session.snapshot.is_some() {
                     banner(
                         ui,
                         p,
@@ -4876,6 +5315,15 @@ impl Harbor {
                     }
                 }
                 ui.add_space(6.0);
+                if self.pending_detail(ui,p) || (self.restoring() && !matches!(self.page,BACKUPS|SETTINGS|CONNECTION)) {
+                    return;
+                }
+                if self.session.snapshot.is_none()
+                    && !matches!(self.page, CONNECTION | SETTINGS | BACKUPS | SERVICE)
+                {
+                    self.offline(ui, p);
+                    return;
+                }
                 match self.page {
                     SETTINGS => self.settings(ui, p),
                     DATABASES => self.databases(ui, p),
@@ -4893,10 +5341,9 @@ impl Harbor {
                     _ => self.overview(ui, p),
                 }
             });
-        if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
-            self.session.request(Operation::Refresh);
-        }
+        self.quick_switch(ctx, p);
         self.dialogs(ctx);
+        self.protect_close(ctx);
     }
 }
 /// sudoers rule allowing exactly the commands Harbor runs with elevation.
@@ -4945,7 +5392,7 @@ fn page_subtitle(page: usize) -> &'static str {
         CONSOLE => "jeden příkaz SQL; čtení bezpečně, zápis po potvrzení",
         COMPARE => "proměnné, účty a schémata dvou serverů vedle sebe",
         BACKUPS => "zálohy do ZIP, obnova a plánování",
-        CONNECTION => "uložené profily a připojení",
+        CONNECTION => "profily serverů MariaDB",
         _ => "vzhled a chování aplikace",
     }
 }
@@ -4963,12 +5410,29 @@ fn toolbar(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(6.0);
 }
 fn search(ui: &mut egui::Ui, text: &mut String) {
+    let id = egui::Id::new("page-filter");
+    if ui.is_enabled()
+        && ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id))
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        text.clear();
+        ui.memory_mut(|m| m.surrender_focus(id));
+    }
     ui.add(
         egui::TextEdit::singleline(text)
-            .hint_text("🔍 Hledat…")
-            .margin(egui::Margin::symmetric(8, 5))
-            .desired_width(220.0),
+            .id(id)
+            .hint_text("Filtrovat…     Ctrl+F")
+            .margin(egui::Margin::symmetric(10, 7))
+            .desired_width(198.0),
     );
+    if !text.is_empty()
+        && ui
+            .button("×")
+            .on_hover_text("Vymazat filtr (Esc)")
+            .clicked()
+    {
+        text.clear();
+    }
 }
 fn empty_detail(ui: &mut egui::Ui, p: Palette, text: &str) {
     panel_frame(p).show(ui, |ui| {
@@ -5026,50 +5490,191 @@ fn data_table(
     mut add_cell: impl FnMut(&mut egui::Ui, usize, usize),
 ) -> Option<usize> {
     use egui_extras::{Column, TableBuilder};
+    if rows == 0 {
+        ui.label(
+            RichText::new("Žádné položky pro tento výběr.").color(ui.visuals().weak_text_color()),
+        );
+        return None;
+    }
     let mut clicked = None;
-    let muted = ui.visuals().weak_text_color();
-    let mut table = TableBuilder::new(ui)
-        .id_salt(id)
-        .striped(true)
-        .resizable(true)
-        .sense(egui::Sense::click())
-        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-        .auto_shrink([false, max_height.is_some()])
-        .min_scrolled_height(0.0);
-    if let Some(height) = max_height {
-        table = table.max_scroll_height(height);
+    let focused = ui.memory(|m| m.focused());
+    if max_height.is_none()
+        && id != "console_rows"
+        && ui.is_enabled()
+        && (focused.is_none() || focused == Some(egui::Id::new("page-filter")))
+    {
+        use egui::Key::*;
+        let step = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        let page = ((ui.available_height() - 31.) / 35.).floor().max(1.) as usize;
+        if step(ArrowDown) {
+            clicked = Some(selected.map_or(0, |index| index + 1).min(rows - 1));
+        } else if step(ArrowUp) {
+            clicked = Some(selected.unwrap_or(rows).saturating_sub(1));
+        } else if step(PageDown) {
+            clicked = Some((selected.unwrap_or(0) + page).min(rows - 1));
+        } else if step(PageUp) {
+            clicked = Some(selected.unwrap_or(rows).saturating_sub(page));
+        }
     }
-    for width in widths {
-        table = table.column(match width {
-            Some(w) => Column::initial(*w).at_least(40.0).clip(true),
-            None => Column::remainder().at_least(40.0).clip(true),
-        });
-    }
-    table
-        .header(28.0, |mut header| {
-            for title in headers {
-                header.col(|ui| {
-                    ui.label(RichText::new(*title).small().strong().color(muted));
-                });
-            }
+    // Size columns against the pane, not against a guessed remainder. A
+    // horizontal scroll inside a split otherwise leaves the last column clipped.
+    // TableBuilder adds cell padding and a trailing inset; keep the last
+    // column inside the pane instead of clipping its final glyphs.
+    let available = (ui.available_width() - 28.).max(80.);
+    let gaps = 9. * (headers.len().saturating_sub(1) as f32) + 10.;
+    let minima: Vec<f32> = headers
+        .iter()
+        .map(|label| {
+            let title = ui
+                .painter()
+                .layout_no_wrap(safe_text(label), bold(12.), Color32::WHITE);
+            (title.size().x + 12.).clamp(48., 168.)
         })
-        .body(|body| {
-            body.rows(30.0, rows, |mut row| {
-                let index = row.index();
-                row.set_selected(selected == Some(index));
-                for column in 0..headers.len() {
-                    row.col(|ui| {
-                        // Cell text must not capture the click (text selection cursor):
-                        // the whole row selects.
-                        ui.style_mut().interaction.selectable_labels = false;
-                        add_cell(ui, index, column)
+        .collect();
+    let mut columns: Vec<f32> = widths
+        .iter()
+        .zip(&minima)
+        .map(|(width, min)| width.unwrap_or(96.).max(*min))
+        .collect();
+    let mut min_total = columns.iter().sum::<f32>() + gaps;
+    // Prefer fitting readable columns over hiding the last ones behind a scroll.
+    if id != "console_rows" && min_total > available + 1. {
+        let floor: Vec<f32> = minima
+            .iter()
+            .enumerate()
+            .map(|(i, min)| {
+                if id == "column-grid" {
+                    match i {
+                        0 => 88.,
+                        1 => 118.,
+                        2 => 48.,
+                        3 => 70.,
+                        4 => 52.,
+                        _ => 108.,
+                    }
+                } else {
+                    *min
+                }
+            })
+            .collect();
+        let floor_total = floor.iter().sum::<f32>() + gaps;
+        if floor_total <= available + 1. {
+            let overflow = min_total - available;
+            let shrinkable: f32 = columns
+                .iter()
+                .zip(&floor)
+                .map(|(column, min)| (*column - *min).max(0.))
+                .sum();
+            if shrinkable > 0. {
+                for (column, min) in columns.iter_mut().zip(&floor) {
+                    let room = (*column - *min).max(0.);
+                    *column -= overflow * (room / shrinkable);
+                }
+            }
+            min_total = columns.iter().sum::<f32>() + gaps;
+        }
+    }
+    let scroll = id == "console_rows" || min_total > available + 1.;
+    if !scroll {
+        let fixed: f32 = columns
+            .iter()
+            .zip(widths)
+            .filter(|(_, width)| width.is_some())
+            .map(|(width, _)| *width)
+            .sum();
+        let flexible = widths.iter().filter(|width| width.is_none()).count();
+        if flexible > 0 {
+            let leftover = (available - gaps - fixed).max(0.) / flexible as f32;
+            for (column, width) in columns.iter_mut().zip(widths) {
+                if width.is_none() {
+                    *column = leftover.max(*column);
+                }
+            }
+        } else if !columns.is_empty() {
+            let extra = (available - gaps - columns.iter().sum::<f32>()).max(0.);
+            *columns.last_mut().unwrap() += extra;
+        }
+    }
+    let muted = ui.visuals().widgets.noninteractive.fg_stroke.color;
+    let header_fill = ui.visuals().panel_fill;
+    let accent = ui.visuals().hyperlink_color;
+    let mut draw = |ui: &mut egui::Ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(9., 3.);
+        if scroll {
+            ui.set_min_width(columns.iter().sum::<f32>() + gaps);
+        }
+        let mut table = TableBuilder::new(ui)
+            .id_salt((id, available.round() as u16))
+            .striped(true)
+            .resizable(true)
+            .sense(if id == "console_rows" {
+                egui::Sense::hover()
+            } else {
+                egui::Sense::click()
+            })
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .auto_shrink([false, max_height.is_some()])
+            .min_scrolled_height(0.0);
+        if let Some(index) = clicked {
+            table = table.scroll_to_row(index, None);
+        }
+        if let Some(height) = max_height {
+            table = table.max_scroll_height(height);
+        }
+        for width in &columns {
+            table = table.column(Column::initial(*width).at_least(40.0).clip(true));
+        }
+        table
+            .header(31.0, |mut header| {
+                for title in headers {
+                    header.col(|ui| {
+                        ui.painter().rect_filled(
+                            ui.max_rect().expand2(Vec2::new(4., 0.)),
+                            0.,
+                            header_fill,
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(safe_text(title)).font(bold(12.)).color(muted),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(safe_text(title));
                     });
                 }
-                if row.response().clicked() {
-                    clicked = Some(index);
-                }
+            })
+            .body(|body| {
+                body.rows(32.0, rows, |mut row| {
+                    let index = row.index();
+                    row.set_selected(selected == Some(index));
+                    for column in 0..headers.len() {
+                        row.col(|ui| {
+                            // Cell text must not capture the click (text selection cursor):
+                            // the whole row selects.
+                            ui.style_mut().interaction.selectable_labels = false;
+                            if column == 0 && id != "console_rows" {
+                                ui.style_mut().override_font_id = Some(bold(14.));
+                                if selected == Some(index) {
+                                    ui.visuals_mut().override_text_color = Some(accent);
+                                }
+                            }
+                            add_cell(ui, index, column)
+                        });
+                    }
+                    if row.response().clicked() {
+                        clicked = Some(index);
+                    }
+                });
             });
-        });
+    };
+    if scroll {
+        egui::ScrollArea::horizontal()
+            .id_salt((id, "wide"))
+            .auto_shrink([false, true])
+            .show(ui, &mut draw);
+    } else {
+        draw(ui);
+    }
     clicked
 }
 /// Dialog windows open in the middle of the window.
@@ -5080,8 +5685,8 @@ fn centered_window<'a>(title: &'a str, ctx: &egui::Context) -> egui::Window<'a> 
         .default_pos(ctx.screen_rect().center())
         .collapsible(false)
         .resizable(true)
-        .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(ctx.screen_rect().center())
+        .max_height(ctx.screen_rect().height() - 90.)
+        .vscroll(true)
         .default_width(580.0)
 }
 /// Destructive changes need the object's name typed exactly.
@@ -5116,69 +5721,21 @@ fn origin_label(v: &Variable) -> &'static str {
         _ => "—",
     }
 }
-fn field(ui: &mut egui::Ui, label: &str, value: &mut String, password: bool) {
-    ui.label(label);
+fn detail_grid(ui: &egui::Ui, id: &str) -> egui::Grid {
+    egui::Grid::new(id)
+        .num_columns(2)
+        .spacing([18., 6.])
+        .max_col_width(((ui.available_width() - 24.) * 0.5).max(100.))
+}
+fn field(ui: &mut egui::Ui, label: &str, value: &mut String, password: bool) -> egui::Response {
+    ui.label(emphasis(label));
     ui.add(
         egui::TextEdit::singleline(value)
             .password(password)
-            .margin(egui::Margin::symmetric(8, 5))
-            .desired_width(ui.available_width().clamp(200.0, 520.0)),
-    );
+            .margin(egui::Margin::symmetric(10, 7))
+            .desired_width(ui.available_width().min(780.0)),
+    )
 }
-fn metric(ui: &mut egui::Ui, p: Palette, label: &str, value: &str, size: f32) {
-    if p.terra {
-        ui.vertical(|ui| {
-            ui.set_min_height(116.0);
-            ui.label(RichText::new(label).size(12.0).color(p.muted));
-            ui.label(
-                RichText::new(value).font(FontId::new(size, FontFamily::Name("serif".into()))),
-            );
-            ui.add_space(16.0);
-            ui.separator();
-        });
-        return;
-    }
-    card(ui, p, |ui| {
-        ui.set_min_height(86.0);
-        ui.label(RichText::new(label).size(12.0).color(p.muted));
-        ui.label(RichText::new(value).size(size));
-    });
-}
-fn chart(ui: &mut egui::Ui, values: &[f64], p: Palette) {
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 180.0), egui::Sense::hover());
-    let painter = ui.painter_at(rect);
-    for i in 0..=3 {
-        let y = egui::lerp(rect.y_range(), i as f32 / 3.0);
-        painter.line_segment(
-            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-            Stroke::new(1.0, p.border),
-        );
-    }
-    if values.len() < 2 {
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "Graf čeká na naměřené vzorky",
-            FontId::proportional(16.0),
-            p.muted,
-        );
-        return;
-    }
-    let max = values.iter().copied().fold(1.0, f64::max);
-    let points = values
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            egui::pos2(
-                rect.left() + rect.width() * i as f32 / (values.len() - 1) as f32,
-                rect.bottom() - rect.height() * (*v / max) as f32,
-            )
-        })
-        .collect();
-    painter.add(egui::Shape::line(points, Stroke::new(2.0, p.accent)));
-}
-
 #[cfg(test)]
 mod tests;
 #[cfg(debug_assertions)]

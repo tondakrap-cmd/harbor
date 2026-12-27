@@ -4,7 +4,8 @@ Architecture: amd64
 Maintainer: Harbor contributors <harbor@example.invalid>
 Section: database
 Priority: optional
-Depends: libc6 (>= 2.35), libgcc-s1
-Description: Terminalovy spravce MariaDB pro lokalni terminal a SSH
+Depends: libc6 (>= 2.39), libgcc-s1, ca-certificates
+Suggests: openssh-client
+Description: Terminal MariaDB manager for local and SSH sessions
  Standalone Rust terminal client. No desktop or MariaDB server dependency.
 

@@ -1,8 +1,14 @@
 # Harbor — návrh správce MariaDB
 
-Upravitelný koncept desktopové aplikace v Rustu pro AlmaLinux a Ubuntu.
-Tato fáze obsahuje pouze návrh ve FigCraftu; žádný databázový klient ani backend.
-Veškeré údaje jsou ukázkové.
+Tato složka zachycuje původní návrhy ve FigCraftu. Popis níže se týká
+prototypu, ne rozsahu [implementovaného Harboru 0.6.1](../README.md).
+Pět obrazovek a ukázková data nejsou snímky běžící aplikace.
+Viz také [čtyři varianty](variants/README.md) a [původní předání](DESIGN_HANDOFF.md).
+
+Na rozdíl od souborů FigCraft a PNG se [themes.json](themes.json) a
+[tui-themes.json](tui-themes.json) vkládají při sestavení do
+[harbor-themes](../crates/harbor-themes/src/lib.rs). Desktop používá písma
+Liberation Sans, Serif a Mono místo návrhových Inter a Merriweather.
 
 ## Otevření
 
@@ -21,15 +27,14 @@ vyhledávání, formulářových polí, vytvoření databáze a ukončení dotaz
 4. Aktivní spojení — seznam procesů a náhled vybraného SQL.
 5. Nové připojení — hostitel, port, účet a TLS.
 
-## Rozhodnutí pro budoucí implementaci
+## Východiska původního návrhu
 
 - Správa přes databázový protokol je oddělena od správy služby v OS.
 - Provozní graf předpokládá vlastní periodický sběr metrik.
-- Údaje o operačním systému nejsou zaručeným výstupem MariaDB protokolu;
-  vyžadují metadata profilu nebo budoucí systémovou integraci.
+- Údaje o operačním systému nejsou zaručeným výstupem MariaDB protokolu.
 - Dlouhé dotazy závisí na oprávněních k zobrazení procesů.
-- Změny oprávnění a ukončení dotazů budou mít vlastní potvrzovací krok.
-- Balíčky a skutečná kompatibilita s AlmaLinux a Ubuntu se ověří při implementaci.
+- Změny oprávnění a ukončení dotazů mají vlastní potvrzovací krok.
+- Pro ověření na Ubuntu a AlmaLinux rozhodují [testy aplikace a balíčků](../docs/VALIDATION.md), nikoli prototyp.
 
 ## Reprodukce
 
