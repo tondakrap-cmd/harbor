@@ -464,46 +464,7 @@ impl Host {
         let current = self.read_config()?;
         let text = render_config(entries, profile)?;
         if let Some(binary) = self.server_binary()? {
-            let temporary = self
-                .check(&["mktemp", "/tmp/harbor-cnf.XXXXXX"], true, None)?
-                .trim()
-                .to_string();
-            path(&temporary)?;
-            let result = self
-                .check(&["tee", &temporary], true, Some(text.as_bytes()))
-                .and_then(|_| {
-                    let output = self.run(
-                        &[
-                            &binary,
-                            &format!("--defaults-file={temporary}"),
-                            "--help",
-                            "--verbose",
-                        ],
-                        true,
-                        None,
-                    )?;
-                    if output.status == 0 {
-                        Ok(())
-                    } else {
-                        let errors: Vec<&str> = output
-                            .stderr
-                            .lines()
-                            .chain(output.stdout.lines())
-                            .filter(|l| l.contains("[ERROR]") || l.contains("unknown"))
-                            .take(3)
-                            .collect();
-                        Err(Error::Validation(format!(
-                            "Server konfiguraci odmítl: {}",
-                            if errors.is_empty() {
-                                format!("kód {}", output.status)
-                            } else {
-                                errors.join(" | ")
-                            }
-                        )))
-                    }
-                });
-            let _ = self.run(&["rm", "-f", &temporary], true, None);
-            result?;
+            self.validate_config(&binary, &text)?;
         }
         if current.exists {
             let backup = format!(
@@ -533,6 +494,53 @@ impl Host {
         let text = self.check(&["tail", "-c", "30000000", path(file)?], true, None)?;
         Ok(aggregate_slow_log(&text))
     }
+    // A server can load libraries even with --help. Use the same non-root
+    // identity for the private temporary file and every validation step.
+    fn validate_config(&self, binary: &str, text: &str) -> Result<()> {
+        let uid = self.check(&["/usr/bin/id", "-u"], false, None)?;
+        let prefix = validation_prefix(&uid)?;
+        let temporary = self.check(
+            &[prefix, &["mktemp", "/tmp/harbor-cnf.XXXXXX"]].concat(),
+            false,
+            None,
+        )?;
+        let temporary = path(temporary.trim())?;
+        let result = self
+            .check(
+                &[prefix, &["tee", temporary]].concat(),
+                false,
+                Some(text.as_bytes()),
+            )
+            .and_then(|_| {
+                let defaults = format!("--defaults-file={temporary}");
+                self.run(
+                    &[prefix, &[binary, &defaults, "--help", "--verbose"]].concat(),
+                    false,
+                    None,
+                )
+            });
+        let _ = self.run(&[prefix, &["rm", "-f", temporary]].concat(), false, None);
+        let output = result?;
+        if output.status == 0 {
+            return Ok(());
+        }
+        let errors: Vec<&str> = output
+            .stderr
+            .lines()
+            .chain(output.stdout.lines())
+            .filter(|l| l.contains("[ERROR]") || l.contains("unknown"))
+            .take(3)
+            .collect();
+        Err(Error::Validation(format!(
+            "Server konfiguraci odmítl: {}",
+            if errors.is_empty() {
+                format!("kód {}", output.status)
+            } else {
+                errors.join(" | ")
+            }
+        )))
+    }
+
     fn server_binary(&self) -> Result<Option<String>> {
         for candidate in [
             "/usr/sbin/mariadbd",
@@ -547,6 +555,25 @@ impl Host {
         Ok(None)
     }
 }
+fn validation_prefix(uid: &str) -> Result<&'static [&'static str]> {
+    match uid.trim().parse::<u32>() {
+        // The pkexec worker and direct root logins must drop privileges before
+        // exec. If setpriv is unavailable, fail rather than retrying as root.
+        Ok(0) => Ok(&[
+            "/usr/bin/setpriv",
+            "--reuid=65534",
+            "--regid=65534",
+            "--clear-groups",
+            "--no-new-privs",
+            "--",
+        ]),
+        Ok(_) => Ok(&[]),
+        Err(_) => Err(Error::Validation(
+            "Nelze zjistit uživatele pro kontrolu konfigurace.".into(),
+        )),
+    }
+}
+
 impl Error {
     fn with_context(self, context: &str) -> Error {
         match self {
@@ -671,6 +698,22 @@ pub fn config_entry(name: &str, value: &str) -> Result<(String, String)> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err(Error::Validation("Neplatný název volby.".into()));
     }
+    // MariaDB accepts dash/underscore aliases and optional option prefixes.
+    let mut option = name.as_str();
+    while let Some(rest) = ["loose_", "skip_", "disable_", "enable_", "maximum_"]
+        .iter()
+        .find_map(|prefix| option.strip_prefix(prefix))
+    {
+        option = rest;
+    }
+    if matches!(
+        option,
+        "plugin_dir" | "plugin_load" | "plugin_load_add" | "early_plugin_load" | "wsrep_provider"
+    ) {
+        return Err(Error::Validation(format!(
+            "Volba {name} pro načítání knihoven není v konfiguraci Harboru povolena."
+        )));
+    }
     let value = value.trim();
     if value.is_empty()
         || !value
@@ -791,7 +834,7 @@ impl HostWorker {
                     #[cfg(target_os = "linux")]
                     (Some(host), None) if host.settings.elevation == Elevation::Pkexec
                         && !matches!(request, HostRequest::Status { .. }) =>
-                            session.request(&host.settings, read_only, request),
+                            session.request(host, read_only, request),
                     (Some(host), None) => handle(host, request),
                     (None, None) => Err(Error::Validation(
                         "Profil nemá nastavený přístup k hostiteli (Připojení → Přístup k serveru).".into(),
@@ -968,6 +1011,58 @@ mod tests {
         assert_eq!(shell_quote("a b"), "'a b'");
         assert_eq!(shell_quote("it's; rm -rf /"), "'it'\\''s; rm -rf /'");
         assert_eq!(shell_quote(""), "''");
+    }
+    #[test]
+    fn validation_never_elevates_the_server_or_accepts_library_options() {
+        let root = validation_prefix("0\n").unwrap();
+        assert_eq!(root[0], "/usr/bin/setpriv");
+        assert!(root.contains(&"--reuid=65534") && root.contains(&"--clear-groups"));
+        assert!(validation_prefix("1000").unwrap().is_empty());
+        assert!(validation_prefix("").is_err());
+        for option in [
+            "plugin-dir",
+            "plugin_load",
+            "Loose-PLUGIN_load-add",
+            "early_plugin_load",
+            "loose-enable-wsrep_provider",
+        ] {
+            assert!(
+                render_config(&[(option.into(), "test".into())], "test").is_err(),
+                "{option}"
+            );
+        }
+        assert!(config_entry("loose-max-connections", "300").is_ok());
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn validation_runs_without_elevation_and_reads_the_staged_options() {
+        use std::os::unix::fs::PermissionsExt;
+        let host = Host::new(HostSettings {
+            access: HostAccess::Local,
+            elevation: Elevation::Pkexec,
+            ..Default::default()
+        })
+        .unwrap();
+        let dir = std::env::temp_dir().join(new_profile_id());
+        std::fs::create_dir(&dir).unwrap();
+        let binary = dir.join("check-options");
+        std::fs::write(
+            &binary,
+            r#"#!/bin/sh
+set -eu
+test "$(/usr/bin/id -u)" != 0
+test "$2" = "--help" && test "$3" = "--verbose"
+grep -qx 'max_connections = 150' "${1#--defaults-file=}"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let text = render_config(&[("max_connections".into(), "150".into())], "test").unwrap();
+        let result = host.validate_config(binary.to_str().unwrap(), &text);
+        std::fs::remove_file(binary).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        result.unwrap();
     }
     #[test]
     fn option_file_is_rendered_and_parsed() {

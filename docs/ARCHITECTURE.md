@@ -123,9 +123,16 @@ a [přehled TUI](../crates/harbor-tui/src/ui/cockpit.rs). Každý klient má vla
   spouštět příkazy lokálně nebo přes `ssh` v režimu `BatchMode=yes`. Zvýšení
   oprávnění je volitelné (`sudo -n`, lokálně i `pkexec`). SSH netuneluje SQL.
   Na Linuxu drží worker po ověření jeden [pomocný proces](../crates/harbor-core/src/host/admin.rs)
-  s pevnou službou, režimem zápisu a adresářem. Komunikuje po dvou anonymních rourách typovanými
-  zprávami bez obecných příkazů shellu. Konec vstupu nebo hodina bez požadavku proces ukončí.
+  s pevnou službou, režimem zápisu a adresářem. Klient vytvoří propojenou dvojici
+  [bezejmenných unixových socketů](https://doc.rust-lang.org/std/os/unix/net/struct.UnixStream.html#method.pair).
+  Jeden konec předá pomocníkovi na standardním vstupu a výstupu. Pomocník odmítne
+  běžné roury a přijímá pouze typované požadavky. Klient čte diagnostiku odděleně
+  a zobrazí nejvýše 300 znaků z prvního neprázdného řádku.
+  Konec vstupu nebo hodina bez správcovského požadavku proces ukončí.
   Po výpadku komunikace se nedokončené zápisy automaticky neopakují.
+  Kontrola voleb serverem běží bez zvýšení oprávnění. Při UID 0 spouští Harbor
+  všechny kroky kontroly přes `setpriv` pod UID a GID 65534 bez doplňkových skupin.
+  Když snížení oprávnění selže, Harbor konfiguraci neuloží.
   Na Windows používá klient Windows PowerShell bez profilu a předává data přes standardní vstup v JSON.
   Formulářová data se nevkládají do zdrojového kódu skriptů.
 

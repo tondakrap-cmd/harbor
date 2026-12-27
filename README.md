@@ -226,6 +226,8 @@ a **pkexec**, profil uložte a připojte se znovu. V TUI odpovídají volby
 Harbor poté posílá požadavky stejnému procesu. Relace končí odpojením,
 změnou připojení, ukončením klienta nebo po **60 minutách bez správcovského
 požadavku**. Běžné dotazy SQL a kontrola stavu služby lhůtu neprodlužují.
+Stránka **Proměnné** čte `zz-harbor.cnf` s běžnými právy. Pokud soubor
+chybí nebo je čitelný, obejde se bez ověření a správcovskou relaci neprodlouží.
 Harbor neukládá systémové heslo. Ověření instalace aktualizací, přístupu ke
 klíčence, přihlášení do MariaDB a přístup přes SSH jsou samostatné.
 
@@ -233,7 +235,10 @@ klíčence, přihlášení do MariaDB a přístup přes SSH jsou samostatné.
   spuštění, restart, zastavení (opsat název služby); journal nebo error log s filtrem.
 - **Trvalá konfigurace:** Harbor spravuje jen vlastní soubor `zz-harbor.cnf` ve skupině
   `[mariadb]` (`/etc/my.cnf.d` na AlmaLinux, `/etc/mysql/mariadb.conf.d` na Ubuntu).
-  Pokud najde binárku serveru, vyzkouší nový soubor přes `--defaults-file=… --help --verbose`.
+  Volby načítající knihovny, například `plugin_load_add`, Harbor odmítá.
+  Pokud najde binárku serveru, vyzkouší nový soubor bez práv roota přes
+  `--defaults-file=… --help --verbose`. Pro kontrolu z účtu root je potřeba
+  `/usr/bin/setpriv` z projektu util-linux.
   Předchozí verzi uloží jako `zz-harbor.cnf.harbor-<čas>.bak`. Změny se projeví
   po restartu, pokud server načítá zvolený adresář.
 

@@ -1,9 +1,15 @@
-//! One pkexec child per local worker. Only typed host requests cross the two
-//! inherited pipes. No addressable socket, reusable token, password or shell.
+//! One pkexec child per local worker. Only typed requests cross an unnamed
+//! socket pair. Unlike a pipe it cannot be reopened through /proc/PID/fd.
 use super::*;
 use std::{
     io::{self, BufRead, BufReader, Read},
-    process::{Child, ChildStdout},
+    net::Shutdown,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::{fs::OpenOptionsExt, net::UnixStream},
+    },
+    process::Child,
+    thread::JoinHandle,
 };
 
 const IDLE: Duration = Duration::from_secs(60 * 60);
@@ -19,16 +25,50 @@ fn frame(input: &mut impl BufRead, limit: usize) -> io::Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+fn file_error(error: io::Error) -> Error {
+    Error::File(error.to_string())
+}
+
+// None means only that the file requires elevated permissions. A missing
+// file is a normal, empty configuration and must not trigger authentication.
+fn local_config(host: &Host) -> Result<Option<HarborConfig>> {
+    let path = format!("{}/{}", host.config_dir()?, HARBOR_CONFIG_FILE);
+    let read = || -> io::Result<String> {
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("Konfigurace musí být běžný soubor."));
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        Ok(text)
+    };
+    let (exists, raw) = match read() {
+        Ok(text) => (true, text),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (false, String::new()),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(None),
+        Err(e) => return Err(file_error(e)),
+    };
+    Ok(Some(HarborConfig {
+        entries: parse_config(&raw),
+        path,
+        exists,
+        raw,
+    }))
+}
+
 struct Connection {
     child: Child,
-    reader: Option<BufReader<ChildStdout>>,
+    channel: BufReader<UnixStream>,
+    diagnostic: Option<JoinHandle<String>>,
     used: Instant,
 }
 impl Drop for Connection {
     fn drop(&mut self) {
         // EOF also ends the helper when the parent crashes.
-        self.child.stdin.take();
-        self.reader.take();
+        let _ = self.channel.get_mut().shutdown(Shutdown::Both);
         let _ = self.child.wait();
     }
 }
@@ -37,10 +77,16 @@ pub(super) struct Session(Option<Connection>);
 impl Session {
     pub(super) fn request(
         &mut self,
-        settings: &HostSettings,
+        host: &Host,
         read_only: bool,
         request: HostRequest,
     ) -> Result<HostResponse> {
+        if matches!(request, HostRequest::ReadConfig) {
+            if let Some(config) = local_config(host)? {
+                return Ok(HostResponse::Config(config));
+            }
+        }
+        let settings = &host.settings;
         let mut command = Command::new("/usr/bin/pkexec");
         command
             .arg(std::env::current_exe().map_err(|e| Error::File(e.to_string()))?)
@@ -73,29 +119,43 @@ impl Session {
             self.0 = None;
         }
         if self.0.is_none() {
+            let (client, peer) = UnixStream::pair().map_err(file_error)?;
+            let input = peer.try_clone().map_err(file_error)?;
             let mut child = command
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
+                .stdin(Stdio::from(OwnedFd::from(input)))
+                .stdout(Stdio::from(OwnedFd::from(peer)))
+                .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|e| {
                     Error::Unsupported(format!(
                         "Nelze spustit pkexec. Ověřte instalaci polkit ({e})."
                     ))
                 })?;
+            // Release the command's copies of the peer so an early exit gives EOF.
+            drop(command);
+            let mut stderr = child.stderr.take().expect("piped");
+            let diagnostic = std::thread::spawn(move || {
+                let mut prefix = Vec::new();
+                let _ = stderr.by_ref().take(4096).read_to_end(&mut prefix);
+                let _ = io::copy(&mut stderr, &mut io::sink());
+                first_line(&String::from_utf8_lossy(&prefix))
+                    .chars()
+                    .take(300)
+                    .collect()
+            });
             self.0 = Some(Connection {
-                reader: Some(BufReader::new(child.stdout.take().expect("piped"))),
+                channel: BufReader::new(client),
+                diagnostic: Some(diagnostic),
                 child,
                 used: Instant::now(),
             });
         }
         let conn = self.0.as_mut().expect("opened");
         let result = conn
-            .child
-            .stdin
-            .as_mut()
-            .expect("piped")
+            .channel
+            .get_mut()
             .write_all(&data)
-            .and_then(|_| frame(conn.reader.as_mut().expect("piped"), REPLY_LIMIT))
+            .and_then(|_| frame(&mut conn.channel, REPLY_LIMIT))
             .and_then(|bytes| serde_json::from_slice::<Reply>(&bytes).map_err(io::Error::other));
         match result {
             Ok(reply) => {
@@ -104,17 +164,41 @@ impl Session {
             }
             Err(_) => {
                 // In particular, never replay a write after losing its response.
+                let diagnostic = conn.diagnostic.take();
+                let _ = conn.channel.get_mut().shutdown(Shutdown::Both);
+                let status = conn.child.wait().ok().and_then(|s| s.code());
                 self.0 = None;
-                Err(Error::Unsupported("Ověření pkexec bylo zrušeno nebo relace skončila. Ověřte stav a podle potřeby akci zopakujte.".into()))
+                let reason = match status {
+                    Some(126) => "Ověření pkexec bylo zrušeno.",
+                    Some(127) => "Ověření nebo spuštění přes pkexec selhalo.",
+                    _ => "Správcovská relace pkexec skončila bez odpovědi.",
+                };
+                let detail = diagnostic.and_then(|t| t.join().ok()).unwrap_or_default();
+                Err(Error::Unsupported(format!(
+                    "{reason} {detail} Ověřte stav a podle potřeby akci zopakujte."
+                )))
             }
         }
     }
+}
+
+// Fail closed if an old launcher passes ordinary pipes to this helper.
+fn unnamed_socket(fd: impl AsFd) -> bool {
+    let Ok(fd) = fd.as_fd().try_clone_to_owned() else {
+        return false;
+    };
+    let stream = UnixStream::from(fd);
+    stream.local_addr().is_ok_and(|a| a.is_unnamed())
+        && stream.peer_addr().is_ok_and(|a| a.is_unnamed())
 }
 
 pub(crate) fn serve(args: &[String]) -> i32 {
     let [service, dir, mode] = args else { return 2 };
     // SAFETY: geteuid takes no arguments and cannot fail.
     if unsafe { libc::geteuid() } != 0 || !matches!(mode.as_str(), "read" | "manage") {
+        return 2;
+    }
+    if !unnamed_socket(io::stdin()) || !unnamed_socket(io::stdout()) {
         return 2;
     }
     // Called at CLI entry before starting the UI, runtime or reader thread.
@@ -225,7 +309,6 @@ fn dispatch(host: &Host, read_only: bool, request: HostRequest) -> Result<HostRe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixStream;
     #[test]
     fn one_session_reuses_process_and_renews_after_idle() {
         let mut session = Session::default();
@@ -242,8 +325,83 @@ mod tests {
             s.0.as_ref().unwrap().child.id()
         };
         let pid = send(&mut session, IDLE);
+        // A separate process of this user must not be able to reopen the
+        // live request channel. Probe only our dummy child, without writing.
+        use std::os::fd::AsRawFd;
+        let fd = session.0.as_ref().unwrap().channel.get_ref().as_raw_fd();
+        assert!(unnamed_socket(
+            session.0.as_ref().unwrap().channel.get_ref()
+        ));
+        assert!(!unnamed_socket(std::fs::File::open("/dev/null").unwrap()));
+        let probe = Command::new("/bin/sh")
+            .args(["-c", r#": >> "$1""#, "probe"])
+            .arg(format!("/proc/{}/fd/{fd}", std::process::id()))
+            .output()
+            .unwrap();
+        assert!(!probe.status.success(), "reopened the request channel");
         assert_eq!(send(&mut session, IDLE), pid);
         assert_ne!(send(&mut session, Duration::ZERO), pid);
+    }
+    #[test]
+    fn cancelled_authentication_drains_and_sanitizes_stderr() {
+        let mut session = Session::default();
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"printf 'cancelled\033\nsecond line\n' >&2; head -c 262144 /dev/zero >&2; exit 126"#,
+        ]);
+        let error = session
+            .exchange(command, HostRequest::Control(ServiceAction::Restart), IDLE)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("zrušeno") && error.contains("cancelled"),
+            "{error}"
+        );
+        assert!(!error.contains('\x1b') && !error.contains("second line"));
+        assert!(session.0.is_none());
+    }
+    #[test]
+    fn readable_or_missing_config_never_starts_pkexec() {
+        let dir = std::env::temp_dir().join(new_profile_id());
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join(HARBOR_CONFIG_FILE);
+        let host = Host::new(HostSettings {
+            access: HostAccess::Local,
+            elevation: Elevation::Pkexec,
+            config_dir: dir.to_str().unwrap().into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut session = Session::default();
+        let mut read = || match session
+            .request(&host, true, HostRequest::ReadConfig)
+            .unwrap()
+        {
+            HostResponse::Config(config) => config,
+            _ => panic!("missing config response"),
+        };
+        assert!(!read().exists);
+        std::fs::write(&file, "[mariadb]\nmax_connections=150\n").unwrap();
+        let config = read();
+        assert!(config.exists);
+        assert_eq!(
+            config.entries,
+            vec![("max_connections".into(), "150".into())]
+        );
+        assert!(session.0.is_none());
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(local_config(&host).unwrap().is_none());
+        }
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &file).unwrap();
+        assert!(local_config(&host).is_err());
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
     #[test]
     fn idle_timeout_closes_even_a_partial_request() {
