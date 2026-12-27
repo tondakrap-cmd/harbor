@@ -177,9 +177,13 @@ fn hex_sha256(bytes: &[u8]) -> String {
 fn update_session_uses_the_lookup_double_without_network() {
     let lookup = StaticReleaseLookup {
         latest: Some(release(
-            "v0.7.0",
+            "v9.9.9",
             false,
-            vec![asset("harbor-tui_0.7.0-1_amd64.deb")],
+            vec![ReleaseAsset {
+                name: "harbor-tui_9.9.9-1_amd64.deb".into(),
+                url: "https://github.com/tondakrap-cmd/harbor/releases/download/v9.9.9/harbor-tui_9.9.9-1_amd64.deb".into(),
+                size: 12,
+            }],
         )),
         ..Default::default()
     };
@@ -195,7 +199,7 @@ fn update_session_uses_the_lookup_double_without_network() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(!session.busy);
-    assert!(session.message.contains("0.7.0") || session.message.contains("aktuální"));
+    assert!(session.message.contains("9.9.9") || session.message.contains("aktuální"));
 }
 
 #[test]
@@ -386,9 +390,13 @@ fn failed_install_hint_does_not_point_at_a_deleted_temp_file() {
 fn confirmed_offer_is_invalidated_when_a_new_check_starts() {
     let lookup = StaticReleaseLookup {
         latest: Some(release(
-            "v0.7.0",
+            "v9.9.9",
             false,
-            vec![sized_asset("harbor_0.7.0-1_amd64.deb", 4)],
+            vec![ReleaseAsset {
+                name: "harbor_9.9.9-1_amd64.deb".into(),
+                url: "https://github.com/tondakrap-cmd/harbor/releases/download/v9.9.9/harbor_9.9.9-1_amd64.deb".into(),
+                size: 4,
+            }],
         )),
         ..Default::default()
     };
