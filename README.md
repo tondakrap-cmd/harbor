@@ -233,6 +233,14 @@ a exportem do CSV. Verze 0.6.1 upozorní na omezený seznam účtů a zohlední 
 kolace a výrazy generovaných sloupců, prefixy a typy indexů i oprávnění k rutinám.
 Nejde o porovnání datových řádků ani automatickou synchronizaci.
 
+### Verze a aktualizace
+
+V *Nastavení* desktopu i TUI je běžící verze. Kontrola stáhne nejnovější vydání
+z [GitHub Releases](https://github.com/tondakrap-cmd/harbor/releases) a koncepty
+přeskočí. Je-li vydání vyšší, Harbor nabídne aktualizaci. Nainstaluje odpovídající
+balíček DEB nebo RPM, pokud ve vydání je; jinak řekne, že balíček není k dispozici.
+Instalace začne až po potvrzení.
+
 ### Před potvrzením změny
 
 U řízených databázových změn v UI zkontrolujte server, cíl a náhled SQL.

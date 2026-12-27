@@ -1386,3 +1386,36 @@ fn compact_column_grid_shows_key_and_extra() {
         );
     }
 }
+#[test]
+fn settings_offer_update_only_after_confirmation() {
+    let ctx = egui::Context::default();
+    let mut app = Harbor::new(&ctx, false);
+    app.store = None;
+    app.updates = UpdateSession::with_lookup(
+        Product::Desktop,
+        std::sync::Arc::new(StaticReleaseLookup {
+            latest: Some(Release {
+                tag: "v9.9.9".into(),
+                version: "9.9.9".into(),
+                draft: false,
+                assets: vec![ReleaseAsset {
+                    name: "harbor_9.9.9-1_amd64.deb".into(),
+                    url: "https://github.com/tondakrap-cmd/harbor/releases/download/v9.9.9/harbor_9.9.9-1_amd64.deb".into(),
+                    size: 4,
+                }],
+            }),
+            ..Default::default()
+        }),
+    );
+    app.page = SETTINGS;
+    app.updates.start_check();
+    let start = std::time::Instant::now();
+    while app.updates.busy && start.elapsed() < Duration::from_secs(2) {
+        app.updates.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.updates.offer().is_some(), "{}", app.updates.message);
+    app.ask = Some(Ask::Update(app.updates.offer().cloned().unwrap()));
+    assert!(app.ask.is_some());
+    assert!(!app.updates.busy, "opening the dialog must not install");
+}

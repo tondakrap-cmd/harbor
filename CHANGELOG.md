@@ -2,6 +2,9 @@
 
 ## 0.7.0
 
+- Desktop i TUI ukazují běžící verzi, porovnají ji s nejnovějším vydáním na
+  GitHubu (koncepty se přeskočí) a při vyšší verzi nabídnou aktualizaci.
+  Instalace použije odpovídající balíček DEB nebo RPM a začne až po potvrzení.
 - Desktop i TUI sdílejí přehled incidentů: závažnost, naměřené hodnoty, doporučený
   postup, omezení měření a přechod do diagnostiky. V simulaci lze vyřešit
   [čekání na zámek](docs/OPERATIONS.md#aplikace-čeká-na-zápis).

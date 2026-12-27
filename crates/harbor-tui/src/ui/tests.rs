@@ -1563,3 +1563,40 @@ fn comparison_lists_differences_and_exports_csv() {
         .contains("commerce.orders.total"));
     std::fs::remove_file(path).unwrap();
 }
+#[test]
+fn settings_show_running_version_and_update_needs_confirmation() {
+    let mut app = demo();
+    app.updates = UpdateSession::with_lookup(
+        Product::Tui,
+        std::sync::Arc::new(StaticReleaseLookup {
+            latest: Some(Release {
+                tag: "v9.9.9".into(),
+                version: "9.9.9".into(),
+                draft: false,
+                assets: vec![ReleaseAsset {
+                    name: "harbor-tui_9.9.9-1_amd64.deb".into(),
+                    url: "https://github.com/tondakrap-cmd/harbor/releases/download/v9.9.9/harbor-tui_9.9.9-1_amd64.deb".into(),
+                    size: 4,
+                }],
+            }),
+            ..Default::default()
+        }),
+    );
+    app.run(Action::Page(SETTINGS));
+    let screen = render(&app, 120, 35);
+    assert!(screen.contains("Běžící verze"), "{screen}");
+    assert!(screen.contains(env!("CARGO_PKG_VERSION")), "{screen}");
+    app.run(Action::CheckUpdate);
+    let start = std::time::Instant::now();
+    while app.updates.busy && start.elapsed() < std::time::Duration::from_secs(2) {
+        app.tick();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    app.tick();
+    assert!(app.updates.offer().is_some(), "{}", app.updates.message);
+    app.run(Action::InstallUpdate);
+    assert!(app.confirm.is_some());
+    key(&mut app, K::Enter);
+    assert!(app.confirm.is_none());
+    assert!(!app.updates.busy, "default confirmation is cancel");
+}

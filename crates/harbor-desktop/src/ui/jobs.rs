@@ -55,6 +55,7 @@ impl Harbor {
     pub(super) fn tick(&mut self) {
         let restoring = self.restoring();
         self.session.tick(self.settings.refresh_seconds);
+        self.updates.poll();
         if !self.session.worker.busy {
             self.jobs.write_submitted = false;
         }

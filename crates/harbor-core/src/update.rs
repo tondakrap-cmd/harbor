@@ -1,0 +1,803 @@
+//! Compare the running Harbor with the latest GitHub Release and install a matching
+//! package only after the user confirms. Version comparison and release selection do
+//! not need the network; the lookup is a trait so tests can supply a double.
+use crate::*;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpStream, ToSocketAddrs},
+    path::Path,
+    process::Command,
+    sync::{
+        mpsc::{self, Receiver, TryRecvError},
+        Arc,
+    },
+    thread,
+    time::Duration,
+};
+
+const REPO_RELEASES: &str = "https://api.github.com/repos/tondakrap-cmd/harbor/releases";
+const USER_AGENT: &str = concat!("harbor/", env!("CARGO_PKG_VERSION"));
+const MAX_JSON: usize = 2 << 20;
+const MAX_PACKAGE: usize = 64 << 20;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Which Harbor binary is asking for an update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Product {
+    Desktop,
+    Tui,
+}
+impl Product {
+    pub fn package_prefix(self) -> &'static str {
+        match self {
+            Self::Desktop => "harbor",
+            Self::Tui => "harbor-tui",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Tui => "TUI",
+        }
+    }
+}
+
+/// Package format of the current operating system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageKind {
+    Deb,
+    Rpm,
+}
+impl PackageKind {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Deb => ".deb",
+            Self::Rpm => ".rpm",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Deb => "DEB",
+            Self::Rpm => "RPM",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub tag: String,
+    pub version: String,
+    pub draft: bool,
+    pub assets: Vec<ReleaseAsset>,
+}
+
+/// Looks up published releases. Production uses GitHub; tests use a double.
+pub trait ReleaseLookup: Send + Sync {
+    fn latest_non_draft(&self) -> Result<Option<Release>>;
+    fn download(&self, url: &str, limit: usize) -> Result<Vec<u8>>;
+}
+
+/// GitHub Releases of tondakrap-cmd/harbor. Drafts are skipped.
+#[derive(Clone, Debug, Default)]
+pub struct GithubReleaseLookup;
+
+impl ReleaseLookup for GithubReleaseLookup {
+    fn latest_non_draft(&self) -> Result<Option<Release>> {
+        let body = https_get(REPO_RELEASES, MAX_JSON)?;
+        let releases = parse_releases_json(&body)?;
+        Ok(releases.into_iter().find(|release| !release.draft))
+    }
+    fn download(&self, url: &str, limit: usize) -> Result<Vec<u8>> {
+        https_get(url, limit)
+    }
+}
+
+/// Test double: returns a prepared release and optional download payloads.
+#[derive(Clone, Debug, Default)]
+pub struct StaticReleaseLookup {
+    pub latest: Option<Release>,
+    pub error: Option<String>,
+    pub downloads: Vec<(String, Vec<u8>)>,
+}
+impl ReleaseLookup for StaticReleaseLookup {
+    fn latest_non_draft(&self) -> Result<Option<Release>> {
+        if let Some(error) = &self.error {
+            return Err(Error::Job(error.clone()));
+        }
+        Ok(self.latest.clone().filter(|release| !release.draft))
+    }
+    fn download(&self, url: &str, limit: usize) -> Result<Vec<u8>> {
+        let bytes = self
+            .downloads
+            .iter()
+            .find(|(candidate, _)| candidate == url)
+            .map(|(_, bytes)| bytes.clone())
+            .ok_or_else(|| Error::Job(format!("Testovací stažení nemá obsah pro {url}.")))?;
+        if bytes.len() > limit {
+            return Err(Error::Job("Stažený soubor je příliš velký.".into()));
+        }
+        Ok(bytes)
+    }
+}
+
+/// Outcome of comparing the running version with the latest non-draft release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateDecision {
+    UpToDate { running: String, latest: String },
+    Newer(UpdateOffer),
+    NoRelease { running: String },
+}
+
+/// A newer release the user may install. `package` is absent when this OS has no asset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateOffer {
+    pub running: String,
+    pub latest: String,
+    pub tag: String,
+    pub product: Product,
+    pub kind: Option<PackageKind>,
+    pub package: Option<ReleaseAsset>,
+    pub checksums: Option<ReleaseAsset>,
+}
+impl UpdateOffer {
+    pub fn summary(&self) -> String {
+        match (&self.package, self.kind) {
+            (Some(package), Some(kind)) => format!(
+                "Je dostupná verze {}. Běží {}. Lze nainstalovat balíček {} ({}).",
+                self.latest,
+                self.running,
+                package.name,
+                kind.label()
+            ),
+            _ => format!(
+                "Je dostupná verze {}. Běží {}. Pro tento systém není k dispozici balíček DEB ani RPM.",
+                self.latest, self.running
+            ),
+        }
+    }
+    pub fn can_install(&self) -> bool {
+        self.package.is_some()
+    }
+}
+
+/// Compare dotted versions such as `0.6.1` and `v0.7.0`. A leading `v` is ignored.
+pub fn compare_versions(left: &str, right: &str) -> Result<std::cmp::Ordering> {
+    Ok(parse_version(left)?.cmp(&parse_version(right)?))
+}
+
+fn parse_version(value: &str) -> Result<Vec<u64>> {
+    let trimmed = value.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() {
+        return Err(Error::Validation("Verze je prázdná.".into()));
+    }
+    let mut parts = Vec::new();
+    for part in trimmed.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::Validation(format!(
+                "Neplatná verze {}.",
+                safe_text(value)
+            )));
+        }
+        parts.push(
+            part.parse::<u64>()
+                .map_err(|_| Error::Validation(format!("Neplatná verze {}.", safe_text(value))))?,
+        );
+    }
+    while parts.last() == Some(&0) && parts.len() > 1 {
+        parts.pop();
+    }
+    Ok(parts)
+}
+
+pub fn parse_releases_json(bytes: &[u8]) -> Result<Vec<Release>> {
+    let raw: Vec<GithubRelease> = serde_json::from_slice(bytes)
+        .map_err(|_| Error::Job("GitHub nevrátil platný seznam vydání.".into()))?;
+    let mut releases = Vec::new();
+    for item in raw {
+        let version = item
+            .tag_name
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .to_string();
+        if parse_version(&version).is_err() {
+            continue;
+        }
+        releases.push(Release {
+            tag: item.tag_name,
+            version,
+            draft: item.draft,
+            assets: item
+                .assets
+                .into_iter()
+                .map(|asset| ReleaseAsset {
+                    name: asset.name,
+                    url: asset.browser_download_url,
+                    size: asset.size,
+                })
+                .collect(),
+        });
+    }
+    Ok(releases)
+}
+
+#[derive(Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    draft: bool,
+    assets: Vec<GithubAsset>,
+}
+#[derive(Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    size: u64,
+}
+
+/// Detect DEB or RPM from os-release, then from `dpkg` / `rpm` on PATH.
+pub fn detect_package_kind() -> Option<PackageKind> {
+    detect_package_kind_from(
+        fs::read_to_string("/etc/os-release").ok().as_deref(),
+        command_exists("dpkg"),
+        command_exists("rpm"),
+    )
+}
+
+pub fn detect_package_kind_from(
+    os_release: Option<&str>,
+    has_dpkg: bool,
+    has_rpm: bool,
+) -> Option<PackageKind> {
+    if let Some(text) = os_release {
+        let mut id = String::new();
+        let mut like = String::new();
+        for line in text.lines() {
+            if let Some(value) = line.strip_prefix("ID=") {
+                id = unquote(value).to_ascii_lowercase();
+            } else if let Some(value) = line.strip_prefix("ID_LIKE=") {
+                like = unquote(value).to_ascii_lowercase();
+            }
+        }
+        let tokens: Vec<&str> = std::iter::once(id.as_str())
+            .chain(like.split_whitespace())
+            .collect();
+        if tokens.iter().any(|token| {
+            matches!(
+                *token,
+                "debian" | "ubuntu" | "linuxmint" | "pop" | "raspbian"
+            )
+        }) {
+            return Some(PackageKind::Deb);
+        }
+        if tokens.iter().any(|token| {
+            matches!(
+                *token,
+                "rhel" | "fedora" | "centos" | "almalinux" | "rocky" | "ol"
+            )
+        }) {
+            return Some(PackageKind::Rpm);
+        }
+    }
+    match (has_dpkg, has_rpm) {
+        (true, false) => Some(PackageKind::Deb),
+        (false, true) => Some(PackageKind::Rpm),
+        (true, true) => Some(PackageKind::Deb),
+        (false, false) => None,
+    }
+}
+
+fn unquote(value: &str) -> String {
+    value.trim().trim_matches('"').to_string()
+}
+
+fn command_exists(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
+}
+
+pub fn matching_package(
+    release: &Release,
+    product: Product,
+    kind: PackageKind,
+) -> Option<&ReleaseAsset> {
+    release.assets.iter().find(|asset| {
+        asset.name.ends_with(kind.extension())
+            && package_matches_product(&asset.name, product, kind)
+    })
+}
+
+fn package_matches_product(name: &str, product: Product, kind: PackageKind) -> bool {
+    match (product, kind) {
+        (Product::Desktop, PackageKind::Deb) => {
+            name.starts_with("harbor_") && !name.starts_with("harbor-tui")
+        }
+        (Product::Tui, PackageKind::Deb) => name.starts_with("harbor-tui_"),
+        (Product::Desktop, PackageKind::Rpm) => {
+            name.starts_with("harbor-") && !name.starts_with("harbor-tui-")
+        }
+        (Product::Tui, PackageKind::Rpm) => name.starts_with("harbor-tui-"),
+    }
+}
+
+fn checksums_asset(release: &Release) -> Option<ReleaseAsset> {
+    release
+        .assets
+        .iter()
+        .find(|asset| asset.name == "SHA256SUMS")
+        .cloned()
+}
+
+/// Fetch the latest non-draft release and compare it with `running`.
+pub fn check_for_update(
+    lookup: &dyn ReleaseLookup,
+    running: &str,
+    product: Product,
+    kind: Option<PackageKind>,
+) -> Result<UpdateDecision> {
+    parse_version(running)?;
+    let Some(release) = lookup.latest_non_draft()? else {
+        return Ok(UpdateDecision::NoRelease {
+            running: running.into(),
+        });
+    };
+    match compare_versions(&release.version, running)? {
+        std::cmp::Ordering::Greater => {
+            let package = kind.and_then(|kind| matching_package(&release, product, kind).cloned());
+            let checksums = checksums_asset(&release);
+            Ok(UpdateDecision::Newer(UpdateOffer {
+                running: running.into(),
+                latest: release.version.clone(),
+                tag: release.tag,
+                product,
+                kind,
+                package,
+                checksums,
+            }))
+        }
+        _ => Ok(UpdateDecision::UpToDate {
+            running: running.into(),
+            latest: release.version,
+        }),
+    }
+}
+
+/// Download the matching package and install it. Call only after the user confirms.
+pub fn install_update(lookup: &dyn ReleaseLookup, offer: &UpdateOffer) -> Result<String> {
+    let Some(package) = &offer.package else {
+        return Err(Error::Job(
+            "Pro tento systém není k dispozici balíček DEB ani RPM.".into(),
+        ));
+    };
+    let Some(kind) = offer.kind else {
+        return Err(Error::Job(
+            "Pro tento systém není k dispozici balíček DEB ani RPM.".into(),
+        ));
+    };
+    if package.size > MAX_PACKAGE as u64 {
+        return Err(Error::Job("Balíček vydání je příliš velký.".into()));
+    }
+    let bytes = lookup.download(&package.url, MAX_PACKAGE)?;
+    if let Some(checksums) = &offer.checksums {
+        let sums = lookup.download(&checksums.url, MAX_JSON)?;
+        verify_checksum(&package.name, &bytes, &sums)?;
+    }
+    let dir = std::env::temp_dir().join(format!("harbor-update-{}", std::process::id()));
+    fs::create_dir_all(&dir)
+        .map_err(|e| Error::File(format!("nelze vytvořit {}: {e}", dir.display())))?;
+    let path = dir.join(&package.name);
+    fs::write(&path, &bytes)
+        .map_err(|e| Error::File(format!("nelze uložit {}: {e}", path.display())))?;
+    install_package(kind, &path)?;
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_dir(&dir);
+    Ok(format!(
+        "Harbor {} je nainstalován. Ukončete aplikaci a spusťte ji znovu.",
+        offer.latest
+    ))
+}
+
+pub fn verify_checksum(name: &str, bytes: &[u8], sums: &[u8]) -> Result<()> {
+    let text =
+        std::str::from_utf8(sums).map_err(|_| Error::Job("SHA256SUMS není platný text.".into()))?;
+    let expected = text.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let file = parts.next()?.trim_start_matches('*');
+        (file == name).then_some(hash)
+    });
+    let Some(expected) = expected else {
+        return Err(Error::Job(format!(
+            "SHA256SUMS neobsahuje součet pro {}.",
+            safe_text(name)
+        )));
+    };
+    let actual = hex(&Sha256::digest(bytes));
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(Error::Job(format!(
+            "Kontrolní součet balíčku {} nesouhlasí.",
+            safe_text(name)
+        )));
+    }
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn install_argv(kind: PackageKind, path: &Path, elevate: bool) -> Vec<String> {
+    let installer = match kind {
+        PackageKind::Deb => vec![
+            "apt-get".into(),
+            "install".into(),
+            "-y".into(),
+            path.display().to_string(),
+        ],
+        PackageKind::Rpm => vec![
+            "dnf".into(),
+            "install".into(),
+            "-y".into(),
+            path.display().to_string(),
+        ],
+    };
+    if !elevate {
+        return installer;
+    }
+    let mut argv = if command_exists("pkexec") {
+        vec!["pkexec".into()]
+    } else {
+        vec!["sudo".into(), "-n".into()]
+    };
+    argv.extend(installer);
+    argv
+}
+
+fn install_package(kind: PackageKind, path: &Path) -> Result<()> {
+    let elevate = unsafe { libc::geteuid() } != 0;
+    let argv = install_argv(kind, path, elevate);
+    let output = Command::new(&argv[0])
+        .args(&argv[1..])
+        .env("LC_ALL", "C.UTF-8")
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .output()
+        .map_err(|e| Error::Unsupported(format!("nelze spustit {}: {e}", argv[0])))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stderr);
+    let hint = argv.join(" ");
+    Err(Error::Job(format!(
+        "Instalace se nezdařila. Spusťte ručně: {hint}. {}",
+        safe_text(detail.trim())
+    )))
+}
+
+/// Background check and install so the UI stays responsive. Never installs by itself.
+pub struct UpdateSession {
+    lookup: Arc<dyn ReleaseLookup>,
+    product: Product,
+    running: String,
+    kind: Option<PackageKind>,
+    rx: Option<Receiver<UpdateEvent>>,
+    pub busy: bool,
+    pub decision: Option<UpdateDecision>,
+    pub message: String,
+}
+enum UpdateEvent {
+    Checked(Result<UpdateDecision>),
+    Installed(Result<String>),
+}
+impl UpdateSession {
+    pub fn new(product: Product) -> Self {
+        Self::with_lookup(product, Arc::new(GithubReleaseLookup))
+    }
+    pub fn with_lookup(product: Product, lookup: Arc<dyn ReleaseLookup>) -> Self {
+        Self {
+            lookup,
+            product,
+            running: env!("CARGO_PKG_VERSION").into(),
+            kind: detect_package_kind(),
+            rx: None,
+            busy: false,
+            decision: None,
+            message: format!("Běžící verze: {}", env!("CARGO_PKG_VERSION")),
+        }
+    }
+    pub fn running(&self) -> &str {
+        &self.running
+    }
+    pub fn offer(&self) -> Option<&UpdateOffer> {
+        match &self.decision {
+            Some(UpdateDecision::Newer(offer)) => Some(offer),
+            _ => None,
+        }
+    }
+    pub fn start_check(&mut self) -> bool {
+        if self.busy {
+            return false;
+        }
+        let lookup = Arc::clone(&self.lookup);
+        let running = self.running.clone();
+        let product = self.product;
+        let kind = self.kind;
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.busy = true;
+        self.message = "Kontroluji nejnovější vydání na GitHubu…".into();
+        thread::spawn(move || {
+            let _ = tx.send(UpdateEvent::Checked(check_for_update(
+                lookup.as_ref(),
+                &running,
+                product,
+                kind,
+            )));
+        });
+        true
+    }
+    pub fn start_install(&mut self) -> bool {
+        if self.busy {
+            return false;
+        }
+        let Some(offer) = self.offer().cloned() else {
+            self.message = "Nejdřív zkontrolujte aktualizace.".into();
+            return false;
+        };
+        if !offer.can_install() {
+            self.message = "Pro tento systém není k dispozici balíček DEB ani RPM.".into();
+            return false;
+        }
+        let lookup = Arc::clone(&self.lookup);
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.busy = true;
+        self.message = format!("Stahuji a instaluji Harbor {}…", offer.latest);
+        thread::spawn(move || {
+            let _ = tx.send(UpdateEvent::Installed(install_update(
+                lookup.as_ref(),
+                &offer,
+            )));
+        });
+        true
+    }
+    pub fn poll(&mut self) {
+        let Some(rx) = &self.rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(UpdateEvent::Checked(result)) => {
+                self.busy = false;
+                self.rx = None;
+                match result {
+                    Ok(decision) => {
+                        self.message = match &decision {
+                            UpdateDecision::UpToDate { running, latest } => format!(
+                                "Běžící verze {running} je aktuální (nejnovější vydání {latest})."
+                            ),
+                            UpdateDecision::Newer(offer) => offer.summary(),
+                            UpdateDecision::NoRelease { running } => format!(
+                                "Běžící verze {running}. Na GitHubu není žádné zveřejněné vydání."
+                            ),
+                        };
+                        self.decision = Some(decision);
+                    }
+                    Err(error) => {
+                        self.message = format!("Kontrola vydání selhala: {error}");
+                    }
+                }
+            }
+            Ok(UpdateEvent::Installed(result)) => {
+                self.busy = false;
+                self.rx = None;
+                self.message = match result {
+                    Ok(text) => text,
+                    Err(error) => format!("Aktualizace se nezdařila: {error}"),
+                };
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.busy = false;
+                self.rx = None;
+                self.message = "Kontrola aktualizace byla přerušena.".into();
+            }
+        }
+    }
+}
+
+fn https_get(url: &str, limit: usize) -> Result<Vec<u8>> {
+    let mut current = url.to_string();
+    for _ in 0..6 {
+        let (status, headers, body) = https_get_once(&current, limit)?;
+        if (300..400).contains(&status) {
+            let location = headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+                .map(|(_, value)| value.clone())
+                .ok_or_else(|| Error::Job("GitHub přesměroval bez cílové adresy.".into()))?;
+            current = resolve_redirect(&current, &location)?;
+            continue;
+        }
+        if status == 404 {
+            return Err(Error::Job("GitHub vydání nenašel.".into()));
+        }
+        if status == 403 {
+            return Err(Error::Job(
+                "GitHub odmítl požadavek (limit nebo oprávnění). Zkuste to později.".into(),
+            ));
+        }
+        if !(200..300).contains(&status) {
+            return Err(Error::Job(format!("GitHub vrátil stav {status}.")));
+        }
+        return Ok(body);
+    }
+    Err(Error::Job(
+        "Příliš mnoho přesměrování při stahování vydání.".into(),
+    ))
+}
+
+fn resolve_redirect(current: &str, location: &str) -> Result<String> {
+    if location.starts_with("https://") {
+        return Ok(location.to_string());
+    }
+    if location.starts_with('/') {
+        let host = current
+            .strip_prefix("https://")
+            .and_then(|rest| rest.split('/').next())
+            .ok_or_else(|| Error::Job("Neplatná adresa vydání.".into()))?;
+        return Ok(format!("https://{host}{location}"));
+    }
+    Err(Error::Job(
+        "GitHub vrátil nepodporované přesměrování.".into(),
+    ))
+}
+
+fn allowed_host(host: &str) -> bool {
+    host == "api.github.com"
+        || host == "github.com"
+        || host.ends_with(".github.com")
+        || host.ends_with(".githubusercontent.com")
+}
+
+type HttpResponse = (u16, Vec<(String, String)>, Vec<u8>);
+
+fn https_get_once(url: &str, limit: usize) -> Result<HttpResponse> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| Error::Job("Stahovat lze jen přes HTTPS.".into()))?;
+    let (hostport, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let path = format!("/{path}");
+    let (host, port) = match hostport.split_once(':') {
+        Some((host, port)) => (
+            host,
+            port.parse::<u16>()
+                .map_err(|_| Error::Job("Neplatný port vydání.".into()))?,
+        ),
+        None => (hostport, 443),
+    };
+    if !allowed_host(host) {
+        return Err(Error::Job(format!(
+            "Adresa {} není GitHub.",
+            safe_text(host)
+        )));
+    }
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut roots = rustls::RootCertStore::empty();
+    let loaded = rustls_native_certs::load_native_certs();
+    for cert in loaded.certs {
+        let _ = roots.add(cert);
+    }
+    if roots.is_empty() {
+        return Err(Error::Tls);
+    }
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let server_name =
+        rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| Error::Tls)?;
+    let conn =
+        rustls::ClientConnection::new(Arc::new(config), server_name).map_err(|_| Error::Tls)?;
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| Error::Network)?
+        .next()
+        .ok_or(Error::Network)?;
+    let stream = TcpStream::connect_timeout(&addr, HTTP_TIMEOUT).map_err(|_| Error::Network)?;
+    stream
+        .set_read_timeout(Some(HTTP_TIMEOUT))
+        .and_then(|_| stream.set_write_timeout(Some(HTTP_TIMEOUT)))
+        .map_err(|_| Error::Network)?;
+    let mut tls = rustls::StreamOwned::new(conn, stream);
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {USER_AGENT}\r\nAccept: application/vnd.github+json, application/octet-stream\r\nConnection: close\r\n\r\n"
+    );
+    tls.write_all(request.as_bytes())
+        .map_err(|_| Error::Network)?;
+    let mut raw = Vec::new();
+    tls.take((limit + 16 * 1024) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|_| Error::Network)?;
+    parse_http_response(&raw, limit)
+}
+
+fn parse_http_response(raw: &[u8], limit: usize) -> Result<HttpResponse> {
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| Error::Job("Neplatná odpověď GitHubu.".into()))?;
+    let header_text = std::str::from_utf8(&raw[..split])
+        .map_err(|_| Error::Job("Neplatná odpověď GitHubu.".into()))?;
+    let mut lines = header_text.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| Error::Job("Neplatný stav odpovědi GitHubu.".into()))?;
+    let mut headers = Vec::new();
+    let mut chunked = false;
+    let mut length = None;
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            let name = name.trim().to_string();
+            let value = value.trim().to_string();
+            if name.eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.parse::<usize>().ok();
+            }
+            headers.push((name, value));
+        }
+    }
+    let body = &raw[split + 4..];
+    let decoded = if chunked {
+        decode_chunked(body, limit)?
+    } else if let Some(length) = length {
+        if length > limit {
+            return Err(Error::Job("Odpověď GitHubu je příliš velká.".into()));
+        }
+        body.get(..length.min(body.len())).unwrap_or(body).to_vec()
+    } else {
+        if body.len() > limit {
+            return Err(Error::Job("Odpověď GitHubu je příliš velká.".into()));
+        }
+        body.to_vec()
+    };
+    Ok((status, headers, decoded))
+}
+
+fn decode_chunked(body: &[u8], limit: usize) -> Result<Vec<u8>> {
+    let mut rest = body;
+    let mut out = Vec::new();
+    loop {
+        let line_end = rest
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .ok_or_else(|| Error::Job("Neplatné kódování odpovědi GitHubu.".into()))?;
+        let size_text = std::str::from_utf8(&rest[..line_end])
+            .map_err(|_| Error::Job("Neplatné kódování odpovědi GitHubu.".into()))?;
+        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| Error::Job("Neplatné kódování odpovědi GitHubu.".into()))?;
+        rest = &rest[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        if out.len() + size > limit || rest.len() < size + 2 {
+            return Err(Error::Job("Odpověď GitHubu je příliš velká.".into()));
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
+    Ok(out)
+}

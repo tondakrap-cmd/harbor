@@ -114,6 +114,8 @@ enum Action {
     DeleteProfile,
     RetryPasswordRemovals,
     Quit,
+    CheckUpdate,
+    InstallUpdate,
 }
 const MENU: &[(&str, Action)] = &[
     ("Server (1)", Action::Page(SERVER)),
@@ -204,6 +206,11 @@ const MENU: &[(&str, Action)] = &[
         Action::RetryPasswordRemovals,
     ),
     ("Konec", Action::Quit),
+    ("Aktualizace: zkontrolovat vydání", Action::CheckUpdate),
+    (
+        "Aktualizace: nainstalovat novější verzi…",
+        Action::InstallUpdate,
+    ),
 ];
 /// Actions of a screen, offered first in the menu (F10) on that screen.
 fn page_actions(page: usize) -> &'static [Action] {
@@ -288,6 +295,7 @@ fn page_actions(page: usize) -> &'static [Action] {
             Action::RetryPasswordRemovals,
             Action::Demo,
         ],
+        SETTINGS => &[Action::CheckUpdate, Action::InstallUpdate],
         _ => &[Action::Refresh, Action::Demo, Action::Disconnect],
     }
 }
@@ -547,6 +555,8 @@ enum Pending {
     WriteConfig(Vec<(String, String)>),
     /// A console statement that writes: (database, SQL).
     ConsoleWrite(String, String),
+    /// Install a newer Harbor package after the user confirms.
+    Update(UpdateOffer),
 }
 struct Confirmation {
     action: Pending,
@@ -645,6 +655,7 @@ impl Confirmation {
                 | Pending::DeleteBackup(_)
                 | Pending::Unschedule(_)
                 | Pending::Service(..)
+                | Pending::Update(_)
         )
     }
 }
@@ -698,6 +709,7 @@ pub struct App {
     log_from_file: bool,
     /// 0 = all, 1 = warnings and errors, 2 = errors.
     log_level: u8,
+    updates: UpdateSession,
     pub quit: bool,
 }
 #[derive(Clone, Copy)]
@@ -772,6 +784,14 @@ impl App {
             loaded_replication: None,
             log_from_file: false,
             log_level: 0,
+            updates: if cfg!(test) {
+                UpdateSession::with_lookup(
+                    Product::Tui,
+                    std::sync::Arc::new(StaticReleaseLookup::default()),
+                )
+            } else {
+                UpdateSession::new(Product::Tui)
+            },
             quit: false,
         };
         if args.iter().any(|a| a == "--demo") {
@@ -795,6 +815,7 @@ impl App {
     }
     pub fn tick(&mut self) {
         self.session.tick(self.settings.refresh_seconds);
+        self.updates.poll();
         self.sync_server_scope();
         self.recheck_confirmation();
         if !self.session.stale && self.session.snapshot.is_some() {
@@ -806,7 +827,11 @@ impl App {
         self.follow_drilldown();
     }
     pub fn wakeup(&self) -> std::time::Duration {
-        self.session.next_wakeup(self.settings.refresh_seconds)
+        if self.updates.busy {
+            std::time::Duration::from_millis(100)
+        } else {
+            self.session.next_wakeup(self.settings.refresh_seconds)
+        }
     }
     pub fn finish_jobs(&mut self) {
         while self.session.has_pending_jobs() || self.session.has_unfinished_writes() {
@@ -1974,6 +1999,13 @@ impl App {
                 lines.push("Zápisový příkaz se provede tak, jak je napsaný:".into());
                 lines.push(format!("  {}", safe_text(sql)));
             }
+            Pending::Update(offer) => {
+                lines.push(offer.summary());
+                lines.push(
+                    "Balíček se stáhne z GitHub Releases a nainstaluje. Poté Harbor ukončete a spusťte znovu."
+                        .into(),
+                );
+            }
             Pending::WriteConfig(entries) => {
                 lines.push(
                     "Nový obsah souboru Harboru (ověří se binárkou serveru nanečisto):".into(),
@@ -2946,8 +2978,20 @@ impl App {
             format!("Barvy: {} (auto / truecolor / 16 / mono)", self.colors),
             format!("Rámečky ASCII: {}", if self.ascii { "ano" } else { "ne" }),
             format!("Obnovování: {} sekund", self.settings.refresh_seconds),
+            format!("Běžící verze: {}", self.updates.running()),
+            format!(
+                "Aktualizace: {} (Enter zkontroluje)",
+                safe_text(&self.updates.message)
+            ),
+            if self.updates.offer().is_some_and(UpdateOffer::can_install) {
+                "Nainstalovat novější vydání… (vyžaduje potvrzení)".into()
+            } else if self.updates.offer().is_some() {
+                "Pro tento systém není k dispozici balíček DEB ani RPM.".into()
+            } else {
+                "Instalace až po kontrole a potvrzení.".into()
+            },
         ];
-        let mut state = ListState::default().with_selected(Some(self.selected.min(3)));
+        let mut state = ListState::default().with_selected(Some(self.selected.min(6)));
         frame.render_stateful_widget(
             List::new(items.map(ListItem::new))
                 .block(self.block(" Nastavení • Enter změní / šipky vyberou ", p))
@@ -3234,7 +3278,7 @@ impl App {
     }
     fn row_count(&self) -> usize {
         match self.page {
-            SETTINGS => 4,
+            SETTINGS => 7,
             SERVER => self.session.triage().findings.len(),
             _ => self.list_rows().len(),
         }
@@ -3263,7 +3307,7 @@ impl App {
             COMPARE | PERFORMANCE | REPLICATION | PROCESSES | VARIABLES | HEALTH | BACKUPS
             | SERVICE => self.detail_focus = true,
             PROFILES => self.profile_dialog(self.profiles().get(self.selected).copied().cloned()),
-            SETTINGS => match self.selected.min(3) {
+            SETTINGS => match self.selected.min(6) {
                 0 => self.next_theme(),
                 1 => {
                     let choices = ["auto", "truecolor", "16", "mono"];
@@ -3277,7 +3321,7 @@ impl App {
                     let ascii = self.ascii;
                     self.save(|s| s.ascii = ascii);
                 }
-                _ => {
+                3 => {
                     let refresh = match self.settings.refresh_seconds {
                         1 => 5,
                         5 => 10,
@@ -3286,6 +3330,8 @@ impl App {
                     };
                     self.save(|s| s.refresh_seconds = refresh);
                 }
+                4 | 5 => self.run(Action::CheckUpdate),
+                _ => self.run(Action::InstallUpdate),
             },
             _ => (),
         }
@@ -4154,6 +4200,24 @@ impl App {
                     None => self.say("Uložená hesla odstraněných profilů jsou odstraněna."),
                 }
             }
+            Action::CheckUpdate => {
+                if !self.updates.start_check() {
+                    self.say("Kontrola aktualizace už běží.");
+                } else {
+                    self.say(self.updates.message.clone());
+                }
+            }
+            Action::InstallUpdate => {
+                if let Some(offer) = self.updates.offer().cloned() {
+                    if offer.can_install() {
+                        self.confirm = Some(Confirmation::new(Pending::Update(offer)));
+                    } else {
+                        self.say("Pro tento systém není k dispozici balíček DEB ani RPM.");
+                    }
+                } else {
+                    self.say("Nejdřív zkontrolujte aktualizace.");
+                }
+            }
             Action::Quit => self.request_quit(),
             Action::Page(_) | Action::NextTheme => unreachable!(),
         }
@@ -4986,6 +5050,11 @@ impl App {
                             Err(error) => self.say(error.to_string()),
                         }
                         self.reload_backups();
+                        return;
+                    }
+                    Pending::Update(_) => {
+                        self.updates.start_install();
+                        self.say(self.updates.message.clone());
                         return;
                     }
                     Pending::Server(change) => change.clone(),
