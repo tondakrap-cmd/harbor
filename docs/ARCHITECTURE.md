@@ -10,7 +10,7 @@ správa **existující služby MariaDB** je oddělená od databázového spojen�
 | --- | --- |
 | [harbor-desktop](../crates/harbor-desktop/src/main.rs) → `harbor` | egui/eframe, [obrazovky a dialogy](../crates/harbor-desktop/src/ui.rs), nativní okno a ikona |
 | [harbor-tui](../crates/harbor-tui/src/main.rs) → `harbor-tui` | Ratatui/Crossterm, obsluha terminálu, [navigace a formuláře](../crates/harbor-tui/src/ui.rs) |
-| [harbor-core](../crates/harbor-core/src/lib.rs) | model, relace, MariaDB, simulace, správa hostitele, zálohy a CLI; bez závislosti na UI |
+| [harbor-core](../crates/harbor-core/src/lib.rs) | model, relace, MariaDB, simulace, správa hostitele, zálohy, CLI a kontrola vydání; bez závislosti na UI |
 | [harbor-themes](../crates/harbor-themes/src/lib.rs) | společné identifikátory motivů a palety; převod na barvy a komponenty provádí každý klient |
 
 Oba vstupní body nejprve předají argumenty [CLI](../crates/harbor-core/src/cli.rs).

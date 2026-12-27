@@ -116,6 +116,8 @@ enum Ask {
     ConsoleWrite(String, String),
     /// The complete new content of Harbor's option file.
     WriteConfig(Vec<(String, String)>),
+    /// Install a newer Harbor package after the user confirms.
+    Update(UpdateOffer),
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TableSort {
@@ -233,6 +235,7 @@ pub struct Harbor {
     compare_filter: Option<Area>,
     selected_diff: Option<String>,
     compare_export: String,
+    updates: UpdateSession,
 }
 #[derive(Clone, Copy)]
 struct Palette {
@@ -511,6 +514,14 @@ impl Harbor {
             compare_filter: None,
             selected_diff: None,
             compare_export: String::new(),
+            updates: if cfg!(test) {
+                UpdateSession::with_lookup(
+                    Product::Desktop,
+                    std::sync::Arc::new(StaticReleaseLookup::default()),
+                )
+            } else {
+                UpdateSession::new(Product::Desktop)
+            },
         };
         app.backup_dir_text = app.settings.backup_dir().display().to_string();
         if let Some(first) = app.settings.profiles.first().cloned() {
@@ -4255,6 +4266,38 @@ impl Harbor {
                     );
                     ui.colored_label(p.muted,"Automaticky se načítá přehled a seznam spojení. Zámky se obnovují při zobrazení, ostatní detaily klávesou F5.");
                 });
+                card(ui, p, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.heading("Verze a aktualizace");
+                    ui.label(format!("Běžící verze: {}", self.updates.running()));
+                    ui.colored_label(p.muted, safe_text(&self.updates.message));
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!self.updates.busy, egui::Button::new("Zkontrolovat aktualizace"))
+                            .clicked()
+                        {
+                            self.updates.start_check();
+                        }
+                        let can_offer = !self.updates.busy
+                            && self
+                                .updates
+                                .offer()
+                                .is_some_and(UpdateOffer::can_install);
+                        if ui
+                            .add_enabled(can_offer, egui::Button::new("Aktualizovat…"))
+                            .clicked()
+                        {
+                            if let Some(offer) = self.updates.offer().cloned() {
+                                self.ask_text.clear();
+                                self.ask = Some(Ask::Update(offer));
+                            }
+                        }
+                    });
+                    ui.colored_label(
+                        p.muted,
+                        "Harbor nikdy neaktualizuje sám. Instalace začne až po potvrzení.",
+                    );
+                });
                 card(ui,p,|ui|{
                     ui.set_min_width(ui.available_width());
                     ui.heading("Klávesové zkratky");
@@ -4587,9 +4630,18 @@ impl Harbor {
                     None,
                     "Odebrat",
                 ),
+                Ask::Update(offer) => (
+                    "Aktualizovat Harbor?",
+                    vec![
+                        offer.summary(),
+                        "Balíček se stáhne z GitHub Releases a nainstaluje. Poté Harbor ukončete a spusťte znovu.".into(),
+                    ],
+                    None,
+                    "Aktualizovat",
+                ),
             };
             ui.heading(heading);
-            let server = !matches!(ask,Ask::DeleteBackup(_)|Ask::Unschedule(_));
+            let server = !matches!(ask,Ask::DeleteBackup(_)|Ask::Unschedule(_)|Ask::Update(_));
             let host = matches!(ask,Ask::Service(_)|Ask::WriteConfig(_));
             let allowed=match &ask {
                 Ask::Service(ServiceAction::Start)=>self.can_start_service(),
@@ -4683,6 +4735,13 @@ impl Harbor {
                             }
                             self.ask = None;
                             self.schedules = schedule::list();
+                        }
+                        Ask::Update(offer) => {
+                            if self.updates.start_install_confirmed(&offer) {
+                                self.ask = None;
+                            } else {
+                                self.message = self.updates.message.clone();
+                            }
                         }
                     }
                 }
@@ -5257,7 +5316,11 @@ impl Harbor {
         self.host_autoload();
         // Results arrive over a channel egui cannot see: poll quickly only while work is
         // in flight, otherwise wake for the next refresh.
-        ctx.request_repaint_after(self.session.next_wakeup(self.settings.refresh_seconds));
+        ctx.request_repaint_after(if self.updates.busy {
+            std::time::Duration::from_millis(100)
+        } else {
+            self.session.next_wakeup(self.settings.refresh_seconds)
+        });
         let p = Palette::new(self.theme);
         if self.styled != Some(self.theme) {
             self.style(ctx, p);
@@ -5393,7 +5456,7 @@ fn page_subtitle(page: usize) -> &'static str {
         COMPARE => "proměnné, účty a schémata dvou serverů vedle sebe",
         BACKUPS => "zálohy do ZIP, obnova a plánování",
         CONNECTION => "profily serverů MariaDB",
-        _ => "vzhled a chování aplikace",
+        _ => "vzhled, chování aplikace a aktualizace",
     }
 }
 /// Frame of a list or detail panel.

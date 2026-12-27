@@ -1591,6 +1591,7 @@ dependencies = [
  "keyring",
  "libc",
  "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "sha1",

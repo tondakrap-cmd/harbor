@@ -12,6 +12,7 @@ pub mod schedule;
 pub mod secrets;
 mod sql;
 mod triage;
+pub mod update;
 mod worker;
 pub use admin::*;
 pub use backend::Backend;
@@ -34,4 +35,11 @@ pub use host::{
 pub use model::*;
 pub use sql::preview;
 pub use triage::{Incident, IncidentTarget, Triage};
+pub use update::{
+    check_for_update, compare_versions, create_private_dir, detect_package_kind_from,
+    install_update, install_update_with, parse_http_response, parse_releases_json, select_package,
+    stage_package, stage_package_in, verify_checksum, GithubReleaseLookup, PackageInstaller,
+    PackageKind, Product, Release, ReleaseAsset, ReleaseLookup, StagedPackage, StaticReleaseLookup,
+    SystemInstaller, UpdateDecision, UpdateOffer, UpdateSession,
+};
 pub use worker::{Operation, OperationKind, Response, Session, Worker};

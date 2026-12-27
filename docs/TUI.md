@@ -35,7 +35,7 @@ i z nabídky `F10`. Nejdřív uvádí akce aktuální stránky, pak ostatní mo�
 | `7` | Služba | Stav systemd a logy při povoleném přístupu k hostiteli, `l` úroveň a `j` zdroj logu |
 | `8` | Zálohy | Přijaté i běžící úlohy, `n` nová záloha, `o` ověření, `p` kontrola obnovy bez zápisu |
 | `9` nebo `F3` | Profily | Výběr, změna a test připojení, `n` nový profil |
-| `0` | Nastavení | Motiv, barvy, rámečky a interval obnovy |
+| `0` | Nastavení | Motiv, barvy, rámečky, interval obnovy, běžící verze a kontrola vydání na GitHubu. Novější verze se nainstaluje jen po potvrzení, a jen když existuje balíček DEB nebo RPM. |
 | `v` | Výkon | `s` řazení podle času, průměru, počtu či řádků, `e` EXPLAIN |
 | `r` | Replikace | Repliky, Galera a binární logy. `Enter` na incidentu replikace v přehledu otevře příslušný kanál. |
 | `F2` | Konzole | `Ctrl+P` / `Ctrl+N` historie relace v poli SQL, `F6` zrušení dotazu, `c` export CSV |
@@ -94,7 +94,11 @@ všech úloh požádejte o ukončení znovu.
 
 ## Vzhled a provoz
 
-V *Nastavení* vyberte řádek a `Enter` přepínejte hodnotu. Motivy jsou
+V *Nastavení* vyberte řádek a `Enter` přepínejte hodnotu. Řádek *Běžící verze*
+a *Aktualizace* načte nejnovější vydání `github.com/tondakrap-cmd/harbor`
+(koncepty se přeskočí). Je-li vydání vyšší, Harbor nabídne instalaci
+odpovídajícího balíčku; bez balíčku to řekne. Instalace nikdy neproběhne sama.
+Motivy jsou
 **Turbo Classic** (výchozí), Original, Terra, Clarity a Nocturne. Volba
 `--ascii` mění rámečky, ne kódování češtiny. `--colors=16`, `--colors=mono`
 a `--colors=truecolor` přepíší při spuštění nastavení barev. Režim `auto`

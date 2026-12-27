@@ -1386,3 +1386,103 @@ fn compact_column_grid_shows_key_and_extra() {
         );
     }
 }
+#[test]
+fn settings_offer_update_only_after_confirmation() {
+    let ctx = egui::Context::default();
+    let mut app = Harbor::new(&ctx, false);
+    app.store = None;
+    app.updates = UpdateSession::with_lookup_kind(
+        Product::Desktop,
+        std::sync::Arc::new(StaticReleaseLookup {
+            latest: Some(Release {
+                tag: "v9.9.9".into(),
+                version: "9.9.9".into(),
+                draft: false,
+                assets: vec![
+                    ReleaseAsset {
+                        name: "harbor_9.9.9-1_amd64.deb".into(),
+                        url: "https://github.com/tondakrap-cmd/harbor/releases/download/v9.9.9/harbor_9.9.9-1_amd64.deb".into(),
+                        size: 4,
+                    },
+                    ReleaseAsset {
+                        name: "harbor-9.9.9-1.el9.x86_64.rpm".into(),
+                        url: "https://github.com/tondakrap-cmd/harbor/releases/download/v9.9.9/harbor-9.9.9-1.el9.x86_64.rpm".into(),
+                        size: 4,
+                    },
+                ],
+            }),
+            ..Default::default()
+        }),
+        Some(PackageKind::Deb),
+    );
+    app.page = SETTINGS;
+    app.updates.start_check();
+    let start = std::time::Instant::now();
+    while app.updates.busy && start.elapsed() < Duration::from_secs(2) {
+        app.updates.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.updates.offer().is_some(), "{}", app.updates.message);
+    app.ask = Some(Ask::Update(app.updates.offer().cloned().unwrap()));
+    assert!(app.ask.is_some());
+    assert!(!app.updates.busy, "opening the dialog must not install");
+}
+
+struct SlowDesktopInstaller;
+impl PackageInstaller for SlowDesktopInstaller {
+    fn install(
+        &self,
+        _product: Product,
+        _kind: PackageKind,
+        _path: &std::path::Path,
+        _expected_version: &str,
+    ) -> harbor_core::Result<()> {
+        std::thread::sleep(Duration::from_millis(250));
+        Ok(())
+    }
+}
+
+#[test]
+fn desktop_close_waits_for_a_confirmed_update_install() {
+    let ctx = egui::Context::default();
+    let mut app = Harbor::new(&ctx, false);
+    app.store = None;
+    let bytes = b"pkg!";
+    app.updates = UpdateSession::with_parts(
+        Product::Desktop,
+        std::sync::Arc::new(StaticReleaseLookup {
+            latest: Some(Release {
+                tag: "v9.9.9".into(),
+                version: "9.9.9".into(),
+                draft: false,
+                assets: vec![ReleaseAsset {
+                    name: "harbor_9.9.9-1_amd64.deb".into(),
+                    url: "https://github.com/tondakrap-cmd/harbor/releases/download/v9.9.9/harbor_9.9.9-1_amd64.deb".into(),
+                    size: 4,
+                }],
+            }),
+            downloads: vec![(
+                "https://github.com/tondakrap-cmd/harbor/releases/download/v9.9.9/harbor_9.9.9-1_amd64.deb".into(),
+                bytes.to_vec(),
+            )],
+            ..Default::default()
+        }),
+        Some(PackageKind::Deb),
+        std::sync::Arc::new(SlowDesktopInstaller),
+    );
+    app.updates.start_check();
+    let start = std::time::Instant::now();
+    while app.updates.busy && start.elapsed() < Duration::from_secs(2) {
+        app.updates.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let offer = app.updates.offer().cloned().unwrap();
+    assert!(app.updates.start_install_confirmed(&offer));
+    assert!(close_blocked(&ctx, &mut app, true));
+    let start = std::time::Instant::now();
+    while app.updates.installing() && start.elapsed() < Duration::from_secs(2) {
+        app.updates.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!app.updates.installing());
+}
