@@ -1,6 +1,6 @@
 # Změny
 
-## Nevydané změny po 0.6.1
+## 0.7.0
 
 - Desktop i TUI sdílejí přehled incidentů: závažnost, naměřené hodnoty, doporučený
   postup, omezení měření a přechod do diagnostiky. V simulaci lze vyřešit
@@ -24,7 +24,10 @@
   rozbalených DEB v CI a zkouška upgradu ze syntetické revize 0.
 - Opravy z review: nesoulad počtu řádků se odmítne před smazáním cíle, záloha
   neběží souběžně s obnovou, `--keep` ověřuje archivy v limitu a započte
-  generované sloupce, TUI čeká na zápisy před ukončením.
+  generované sloupce, TUI čeká na zápisy před ukončením. Výsledek testu
+  spojení patří k poslednímu požadavku daného formuláře. Čekání na zámek
+  metadat zůstane v diagnostice. Přírůstky čítačů se počítají jen ve stejném
+  intervalu po resetu.
 
 ## 0.6.1
 

@@ -1,8 +1,8 @@
 # Harbor ve službě: od hlášení k ověřenému zásahu
 
-Pro pracovní verzi po 0.6.1. Než použijete nové příkazy, ověřte v
+Pro Harbor 0.7.0. Než použijete nové příkazy, ověřte v
 `harbor-tui --help`, že sestavení nabízí `inspect` a `restore --dry-run`.
-Samotné číslo verze je zatím nerozliší.
+Starší sestavení 0.6.1 tyto příkazy nemají.
 
 [Připojení](#převzetí-směny) · [Zámky](#aplikace-čeká-na-zápis) ·
 [Další incidenty](#když-nejde-jen-o-zámky) · [Záloha](#záloha-na-konci-směny) ·

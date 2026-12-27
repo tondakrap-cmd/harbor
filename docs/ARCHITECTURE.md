@@ -1,4 +1,4 @@
-# Architektura Harboru (pracovní verze po 0.6.1)
+# Architektura Harboru (0.7.0)
 
 Desktop a TUI jsou samostatné procesy nad stejnou knihovnou. Nepotřebují
 webový server, vlastní službu Harboru ani společný proces na pozadí. Volitelná

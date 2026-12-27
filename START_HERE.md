@@ -1,6 +1,6 @@
 # Začínáme s Harborem
 
-Tento repozitář obsahuje nevydané změny po 0.6.1, oba klienty i sdílené jádro.
+Tento repozitář obsahuje Harbor 0.7.0, oba klienty i sdílené jádro.
 Není nutné kopírovat návrhy ani zadávat původní vývojový požadavek. Z kořene
 projektu lze s Rustem 1.88.0 v interaktivním terminálu vyzkoušet simulaci bez serveru:
 

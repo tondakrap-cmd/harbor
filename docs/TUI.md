@@ -1,4 +1,4 @@
-# Harbor v terminálu (pracovní verze po 0.6.1)
+# Harbor v terminálu (0.7.0)
 
 `harbor-tui` nepotřebuje grafické prostředí. Spusťte ho v interaktivním
 terminálu UTF-8 o velikosti alespoň **56 × 16**. Pro více údajů vedle sebe
