@@ -151,6 +151,12 @@ impl Profile {
                     "Zadejte hostitele a port, nikoli spojovací URL.".into(),
                 ))
             }
+            #[cfg(windows)]
+            Transport::Unix { .. } => Err(Error::Unsupported(
+                "Unix socket není ve Windows dostupný. Zvolte TCP a ověření identity serveru."
+                    .into(),
+            )),
+            #[cfg(unix)]
             Transport::Unix { path } if !path.starts_with('/') => {
                 Err(Error::Validation("Socket musí mít absolutní cestu.".into()))
             }

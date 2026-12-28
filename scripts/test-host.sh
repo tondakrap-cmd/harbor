@@ -14,7 +14,7 @@ RUN dnf -y install mariadb-server openssh-server sudo procps-ng && dnf clean all
 RUN useradd -m harbor && mkdir -p /home/harbor/.ssh && chmod 700 /home/harbor/.ssh
 COPY id_ed25519.pub /home/harbor/.ssh/authorized_keys
 RUN chown -R harbor:harbor /home/harbor/.ssh && chmod 600 /home/harbor/.ssh/authorized_keys \
- && printf 'harbor ALL=(root) NOPASSWD: /usr/bin/systemctl, /usr/bin/journalctl, /usr/bin/tee, /usr/bin/cp, /usr/bin/mv, /usr/bin/rm, /usr/bin/cat, /usr/bin/tail, /usr/bin/test, /usr/bin/mktemp, /usr/libexec/mariadbd, /usr/sbin/mariadbd\n' > /etc/sudoers.d/harbor \
+ && printf 'harbor ALL=(root) NOPASSWD: /usr/bin/systemctl, /usr/bin/journalctl, /usr/bin/tee, /usr/bin/cp, /usr/bin/mv, /usr/bin/rm, /usr/bin/cat, /usr/bin/tail, /usr/bin/test\n' > /etc/sudoers.d/harbor \
  && chmod 440 /etc/sudoers.d/harbor && systemctl enable mariadb sshd \
  && sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
 CMD ["/sbin/init"]

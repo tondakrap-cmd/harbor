@@ -11,5 +11,6 @@ harbor-themes.workspace = true
 zeroize.workspace = true
 ratatui = { workspace = true, features = ["unstable-rendered-line-info"] }
 crossterm.workspace = true
+[target.'cfg(unix)'.dependencies]
 signal-hook.workspace = true
 

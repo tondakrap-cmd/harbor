@@ -1385,7 +1385,7 @@ fn long_profile_form_scrolls_and_saves_ssh_access() {
     dialog.focus = 12;
     let screen = render(&app, 80, 24);
     assert!(
-        screen.contains("Služba systemd"),
+        screen.contains("Název služby"),
         "focused field visible at 80×24"
     );
     assert!(screen.contains("↑ další pole"));

@@ -1,5 +1,6 @@
 //! Secret service storage against a private gnome-keyring in its own D-Bus session
 //! (`bash scripts/test-keyring.sh`); never touches the user's real keyring.
+#![cfg(unix)]
 use harbor_core::*;
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,13 @@ fn passwords_are_stored_loaded_and_used_for_connecting() {
         .0
         .is_empty());
     profile.remember_password = true;
+    ConfigStore::standard()
+        .unwrap()
+        .update(|s| {
+            assert!(s.profiles.is_empty(), "expected isolated settings");
+            s.profiles.push(profile.clone());
+        })
+        .unwrap();
     assert_eq!(
         secrets::password_for(&profile, Secret::default())
             .unwrap()

@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Explicit opt-in; only a socket under a private test directory and a sentinel allow writes.
 use harbor_core::*;
 use sqlx::{

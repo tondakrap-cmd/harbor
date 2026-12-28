@@ -434,9 +434,9 @@ async fn execute(
                 let connected = Backend::connect(&profile, password.clone()).await?;
                 // Only a password that just worked is remembered.
                 if typed && profile.remember_password && !profile.id.is_empty() {
-                    let id = profile.id.clone();
+                    let login = profile.clone();
                     let stored = tokio::task::spawn_blocking(move || {
-                        secrets::store_password(&id, &password)
+                        secrets::remember_login(&login, &password)
                     })
                     .await
                     .unwrap_or(Err(Error::Worker));

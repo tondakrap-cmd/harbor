@@ -389,7 +389,19 @@ impl Backend {
                     },
                     ..Signals::default()
                 };
-                return Ok((snapshot.clone(), signals));
+                let mut view = snapshot.clone();
+                view.processes.push(Process {
+                    id: view.source,
+                    query_id: 0,
+                    user: "monitor".into(),
+                    host: "localhost".into(),
+                    database: String::new(),
+                    command: "Harbor".into(),
+                    seconds: 0,
+                    state: "Vlastní monitor".into(),
+                    query: String::new(),
+                });
+                return Ok((view, signals));
             }
             Kind::MariaDb(server) => server,
         };
@@ -524,7 +536,7 @@ impl Backend {
                 }
             }
         }
-        snapshot.processes = processes(pool).await?;
+        snapshot.processes = processes(pool, true).await?;
         snapshot.notices.push("Procesy a databáze jsou viditelné jen v rozsahu práv účtu. Operační systém: Nezjištěno. Velikosti jsou přibližné.".into());
         Ok((snapshot, signals))
     }
@@ -1316,7 +1328,7 @@ impl Backend {
             }
             Change::KillConnection { target } | Change::KillQuery { target } => {
                 checked_target(
-                    &processes(pool).await?,
+                    &processes(pool, false).await?,
                     target,
                     matches!(change, Change::KillQuery { .. }),
                 )?;
@@ -1578,8 +1590,49 @@ fn checked_target(processes: &[Process], target: &Process, query_only: bool) -> 
         })
 }
 
-async fn processes(pool: &MySqlPool) -> Result<Vec<Process>> {
-    Ok(sqlx::query("SELECT CAST(ID AS UNSIGNED) AS ID,CAST(QUERY_ID AS UNSIGNED) AS query_id,USER,HOST,COALESCE(DB,'') AS db_name,COMMAND,CAST(TIME AS UNSIGNED) AS elapsed,COALESCE(STATE,'') AS state_name,COALESCE(INFO,'') AS query_text FROM information_schema.PROCESSLIST WHERE ID <> CONNECTION_ID() ORDER BY TIME DESC").fetch_all(pool).await?.iter().map(|r| Ok(Process { id: r.try_get("ID")?, query_id: r.try_get("query_id")?, user: r.try_get("USER")?, host: r.try_get("HOST")?, database: r.try_get("db_name")?, command: r.try_get("COMMAND")?, seconds: r.try_get("elapsed")?, state: r.try_get("state_name")?, query: r.try_get("query_text")? })).collect::<std::result::Result<_, sqlx::Error>>()?)
+// Query the actual connection ID in this statement, even if the pool reconnected.
+// Never return the monitor as a candidate during the final pre-KILL check.
+async fn processes(pool: &MySqlPool, include_monitor: bool) -> Result<Vec<Process>> {
+    let rows = sqlx::query(
+        "SELECT CAST(ID AS UNSIGNED) AS ID, CAST(QUERY_ID AS UNSIGNED) AS query_id,
+         USER, HOST, COALESCE(DB,'') AS db_name, COMMAND, CAST(TIME AS UNSIGNED) AS elapsed,
+         COALESCE(STATE,'') AS state_name, COALESCE(INFO,'') AS query_text,
+         CAST(CONNECTION_ID() AS UNSIGNED) AS monitor_id
+         FROM information_schema.PROCESSLIST WHERE ? OR ID <> CONNECTION_ID()
+         ORDER BY ID = CONNECTION_ID(), TIME DESC",
+    )
+    .bind(include_monitor)
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let id = r.try_get("ID")?;
+            let own = id == r.try_get::<u64, _>("monitor_id")?;
+            Ok(Process {
+                id,
+                query_id: if own { 0 } else { r.try_get("query_id")? },
+                user: r.try_get("USER")?,
+                host: r.try_get("HOST")?,
+                database: r.try_get("db_name")?,
+                command: if own {
+                    "Harbor".into()
+                } else {
+                    r.try_get("COMMAND")?
+                },
+                seconds: r.try_get("elapsed")?,
+                state: if own {
+                    "Vlastní monitor".into()
+                } else {
+                    r.try_get("state_name")?
+                },
+                query: if own {
+                    String::new()
+                } else {
+                    r.try_get("query_text")?
+                },
+            })
+        })
+        .collect()
 }
 /// Connection settings of a profile (shared by the monitoring pool and job connections).
 pub(crate) fn connect_options(profile: &Profile, password: &Secret) -> Result<MySqlConnectOptions> {
@@ -2502,7 +2555,10 @@ mod tests {
         assert!(first.utilization.is_some_and(|n| n > 0.0));
         assert!(first.threads_running.is_some_and(|n| n >= 1));
         assert_eq!(first.slow_per_min, None);
-        assert!(!s.processes.iter().any(|p| p.id == s.source));
+        assert!(s
+            .processes
+            .iter()
+            .any(|p| p.id == s.source && p.command == "Harbor"));
         tokio::time::sleep(Duration::from_millis(550)).await;
         let (next, report) = backend.snapshot_with_triage().await?;
         assert_eq!(s.source, next.source);

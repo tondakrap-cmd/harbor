@@ -1,14 +1,29 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod logo;
 mod ui;
 use eframe::egui;
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // A GUI launch from Explorer should not leave a second console window.
+    #[cfg(all(windows, not(debug_assertions)))]
+    if !args.is_empty() && !args.iter().any(|a| a == "--demo") {
+        use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        // With redirected output or no parent console this may be unnecessary.
+        unsafe {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
     // `harbor backup …` etc. run without opening a window (cron, systemd timers).
     if let Some(code) = harbor_core::cli::run(&args) {
         std::process::exit(code);
     }
     if args.iter().any(|a| a == "--help") {
-        println!("harbor [--demo]\n\n{}", harbor_core::cli::USAGE);
+        println!(
+            "harbor [--demo]\n\n{}\n{}",
+            harbor_core::cli::USAGE,
+            harbor_core::cli::PLATFORM_HELP
+        );
         return Ok(());
     }
     if std::env::args().any(|a| a == "--version") {

@@ -4,6 +4,10 @@
 //! Every command is a fixed program with arguments; values from the user or the server
 //! are validated and, over SSH, quoted for the remote shell. SSH runs in batch mode
 //! (keys / agent only) so it can never hang on a password prompt.
+#[cfg(target_os = "linux")]
+pub(crate) mod admin;
+#[cfg(windows)]
+mod windows;
 use crate::*;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -38,9 +42,9 @@ pub enum Elevation {
 impl Elevation {
     pub fn label(self) -> &'static str {
         match self {
-            Self::None => "žádné (root nebo vlastní práva)",
+            Self::None => "vlastní oprávnění",
             Self::Sudo => "sudo bez hesla",
-            Self::Pkexec => "pkexec (heslo v okně, jen lokálně)",
+            Self::Pkexec => "pkexec (lokálně, hodina nečinnosti)",
         }
     }
 }
@@ -69,6 +73,19 @@ impl HostSettings {
         self.access != HostAccess::None
     }
     pub fn validate(&self) -> Result<()> {
+        #[cfg(windows)]
+        if matches!(self.access, HostAccess::Local) {
+            unit(&self.service)?;
+            if self.elevation != Elevation::None {
+                return Err(Error::Validation(
+                    "Místní služba Windows používá práva přihlášeného uživatele (NONE).".into(),
+                ));
+            }
+            if !self.config_dir.is_empty() {
+                windows::local_path(&self.config_dir)?;
+            }
+            return Ok(());
+        }
         if let HostAccess::Ssh { target, port } = &self.access {
             let valid = !target.is_empty()
                 && !target.starts_with('-')
@@ -209,6 +226,11 @@ impl Host {
             }
             HostAccess::None => unreachable!("checked in new"),
         };
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
         command
             .stdin(if stdin.is_some() {
                 Stdio::piped()
@@ -305,6 +327,10 @@ impl Host {
         )))
     }
     pub fn status(&self, datadir: &str) -> Result<ServiceStatus> {
+        #[cfg(windows)]
+        if self.settings.access == HostAccess::Local {
+            return windows::status(&self.settings.service, datadir);
+        }
         let service = unit(&self.settings.service)?;
         let text = self.check(
             &[
@@ -347,12 +373,20 @@ impl Host {
         Ok(status)
     }
     pub fn control(&self, action: ServiceAction) -> Result<String> {
+        #[cfg(windows)]
+        if self.settings.access == HostAccess::Local {
+            return windows::control(&self.settings.service, action);
+        }
         let service = unit(&self.settings.service)?;
         self.check(&["systemctl", action.verb(), service], true, None)?;
         Ok(format!("Služba {service}: {} provedeno.", action.label()))
     }
     /// The last `lines` lines of the service journal or of a log file.
     pub fn logs(&self, source: &LogSource, lines: u32) -> Result<Vec<String>> {
+        #[cfg(windows)]
+        if self.settings.access == HostAccess::Local {
+            return windows::logs(&self.settings.service, source, lines);
+        }
         let count = lines.clamp(10, 5000).to_string();
         let text = match source {
             LogSource::Journal => {
@@ -397,6 +431,10 @@ impl Host {
         ))
     }
     pub fn read_config(&self) -> Result<HarborConfig> {
+        #[cfg(windows)]
+        if self.settings.access == HostAccess::Local {
+            return windows::config(&self.settings.config_dir);
+        }
         let dir = self.config_dir()?;
         let file = format!("{dir}/{HARBOR_CONFIG_FILE}");
         let exists = self.run(&["test", "-f", &file], false, None)?.status == 0;
@@ -419,64 +457,90 @@ impl Host {
         entries: &[(String, String)],
         profile: &str,
     ) -> Result<HarborConfig> {
+        #[cfg(windows)]
+        if self.settings.access == HostAccess::Local {
+            return windows::write(&self.settings.config_dir, entries, profile);
+        }
         let current = self.read_config()?;
         let text = render_config(entries, profile)?;
         if let Some(binary) = self.server_binary()? {
-            let temporary = self
-                .check(&["mktemp", "/tmp/harbor-cnf.XXXXXX"], true, None)?
-                .trim()
-                .to_string();
-            path(&temporary)?;
-            let result = self
-                .check(&["tee", &temporary], true, Some(text.as_bytes()))
-                .and_then(|_| {
-                    let output = self.run(
-                        &[
-                            &binary,
-                            &format!("--defaults-file={temporary}"),
-                            "--help",
-                            "--verbose",
-                        ],
-                        true,
-                        None,
-                    )?;
-                    if output.status == 0 {
-                        Ok(())
-                    } else {
-                        let errors: Vec<&str> = output
-                            .stderr
-                            .lines()
-                            .chain(output.stdout.lines())
-                            .filter(|l| l.contains("[ERROR]") || l.contains("unknown"))
-                            .take(3)
-                            .collect();
-                        Err(Error::Validation(format!(
-                            "Server konfiguraci odmítl: {}",
-                            if errors.is_empty() {
-                                format!("kód {}", output.status)
-                            } else {
-                                errors.join(" | ")
-                            }
-                        )))
-                    }
-                });
-            let _ = self.run(&["rm", "-f", &temporary], true, None);
-            result?;
+            self.validate_config(&binary, &text)?;
         }
         if current.exists {
-            let backup = format!("{}.harbor-{}.bak", current.path, compact_stamp());
+            let backup = format!(
+                "{}.harbor-{}-{}.bak",
+                current.path,
+                compact_stamp(),
+                new_profile_id()
+            );
             self.check(&["cp", "-p", &current.path, &backup], true, None)?;
         }
-        let staged = format!("{}.harbor-new", current.path);
-        self.check(&["tee", &staged], true, Some(text.as_bytes()))?;
-        self.check(&["mv", "-f", &staged, &current.path], true, None)?;
+        let staged = format!("{}.harbor-{}.tmp", current.path, new_profile_id());
+        let saved = self
+            .check(&["tee", &staged], true, Some(text.as_bytes()))
+            .and_then(|_| self.check(&["mv", "-f", &staged, &current.path], true, None));
+        if let Err(e) = saved {
+            let _ = self.run(&["rm", "-f", &staged], true, None);
+            return Err(e);
+        }
         self.read_config()
     }
     /// The last 30 MB of the slow query log, aggregated by statement shape.
     pub fn slow_log(&self, file: &str) -> Result<Vec<StatementStat>> {
+        #[cfg(windows)]
+        if self.settings.access == HostAccess::Local {
+            return Ok(aggregate_slow_log(&windows::tail(file)?));
+        }
         let text = self.check(&["tail", "-c", "30000000", path(file)?], true, None)?;
         Ok(aggregate_slow_log(&text))
     }
+    // A server can load libraries even with --help. Use the same non-root
+    // identity for the private temporary file and every validation step.
+    fn validate_config(&self, binary: &str, text: &str) -> Result<()> {
+        let uid = self.check(&["/usr/bin/id", "-u"], false, None)?;
+        let prefix = validation_prefix(&uid)?;
+        let temporary = self.check(
+            &[prefix, &["mktemp", "/tmp/harbor-cnf.XXXXXX"]].concat(),
+            false,
+            None,
+        )?;
+        let temporary = path(temporary.trim())?;
+        let result = self
+            .check(
+                &[prefix, &["tee", temporary]].concat(),
+                false,
+                Some(text.as_bytes()),
+            )
+            .and_then(|_| {
+                let defaults = format!("--defaults-file={temporary}");
+                self.run(
+                    &[prefix, &[binary, &defaults, "--help", "--verbose"]].concat(),
+                    false,
+                    None,
+                )
+            });
+        let _ = self.run(&[prefix, &["rm", "-f", temporary]].concat(), false, None);
+        let output = result?;
+        if output.status == 0 {
+            return Ok(());
+        }
+        let errors: Vec<&str> = output
+            .stderr
+            .lines()
+            .chain(output.stdout.lines())
+            .filter(|l| l.contains("[ERROR]") || l.contains("unknown"))
+            .take(3)
+            .collect();
+        Err(Error::Validation(format!(
+            "Server konfiguraci odmítl: {}",
+            if errors.is_empty() {
+                format!("kód {}", output.status)
+            } else {
+                errors.join(" | ")
+            }
+        )))
+    }
+
     fn server_binary(&self) -> Result<Option<String>> {
         for candidate in [
             "/usr/sbin/mariadbd",
@@ -491,6 +555,25 @@ impl Host {
         Ok(None)
     }
 }
+fn validation_prefix(uid: &str) -> Result<&'static [&'static str]> {
+    match uid.trim().parse::<u32>() {
+        // The pkexec worker and direct root logins must drop privileges before
+        // exec. If setpriv is unavailable, fail rather than retrying as root.
+        Ok(0) => Ok(&[
+            "/usr/bin/setpriv",
+            "--reuid=65534",
+            "--regid=65534",
+            "--clear-groups",
+            "--no-new-privs",
+            "--",
+        ]),
+        Ok(_) => Ok(&[]),
+        Err(_) => Err(Error::Validation(
+            "Nelze zjistit uživatele pro kontrolu konfigurace.".into(),
+        )),
+    }
+}
+
 impl Error {
     fn with_context(self, context: &str) -> Error {
         match self {
@@ -517,7 +600,7 @@ fn compact_stamp() -> String {
         .collect()
 }
 pub const HARBOR_CONFIG_FILE: &str = "zz-harbor.cnf";
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServiceAction {
     Start,
     Stop,
@@ -539,12 +622,12 @@ impl ServiceAction {
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LogSource {
     Journal,
     File(String),
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Disk {
     pub mount: String,
     pub total_kib: u64,
@@ -556,7 +639,7 @@ impl Disk {
         self.used_kib * 100 / self.total_kib.max(1)
     }
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceStatus {
     pub unit: String,
     pub description: String,
@@ -575,7 +658,7 @@ impl ServiceStatus {
         self.active == "active"
     }
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarborConfig {
     pub path: String,
     pub exists: bool,
@@ -615,6 +698,22 @@ pub fn config_entry(name: &str, value: &str) -> Result<(String, String)> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err(Error::Validation("Neplatný název volby.".into()));
     }
+    // MariaDB accepts dash/underscore aliases and optional option prefixes.
+    let mut option = name.as_str();
+    while let Some(rest) = ["loose_", "skip_", "disable_", "enable_", "maximum_"]
+        .iter()
+        .find_map(|prefix| option.strip_prefix(prefix))
+    {
+        option = rest;
+    }
+    if matches!(
+        option,
+        "plugin_dir" | "plugin_load" | "plugin_load_add" | "early_plugin_load" | "wsrep_provider"
+    ) {
+        return Err(Error::Validation(format!(
+            "Volba {name} pro načítání knihoven není v konfiguraci Harboru povolena."
+        )));
+    }
     let value = value.trim();
     if value.is_empty()
         || !value
@@ -633,7 +732,7 @@ pub fn render_config(entries: &[(String, String)], profile: &str) -> Result<Stri
          # Ruční úpravy tohoto souboru Harbor přepíše; jiné soubory konfigurace nemění.\n\
          # Předchozí verze: {HARBOR_CONFIG_FILE}.harbor-<čas>.bak ve stejném adresáři.\n\
          [mariadb]\n",
-        profile.replace('\n', " "),
+        profile.replace(['\n', '\r'], " "),
         utc_timestamp(std::time::SystemTime::now())
     );
     for (name, value) in entries {
@@ -645,6 +744,7 @@ pub fn render_config(entries: &[(String, String)], profile: &str) -> Result<Stri
 
 // ---------------------------------------------------------------- background worker
 
+#[derive(Serialize, Deserialize)]
 pub enum HostRequest {
     Status {
         datadir: String,
@@ -664,6 +764,7 @@ pub enum HostRequest {
         path: String,
     },
 }
+#[derive(Serialize, Deserialize)]
 pub enum HostResponse {
     Status(ServiceStatus),
     Controlled(String),
@@ -686,7 +787,7 @@ pub struct HostWorker {
 }
 impl HostWorker {
     pub(crate) fn for_session(profile: &Profile, demo: bool, generation: u64) -> Self {
-        let mut worker = Self::new(profile.host.clone(), demo);
+        let mut worker = Self::spawn(profile.host.clone(), demo, profile.read_only);
         worker.origin = Some((generation, profile.clone()));
         worker
     }
@@ -716,14 +817,24 @@ impl HostWorker {
     }
 
     pub fn new(settings: HostSettings, demo: bool) -> Self {
+        Self::spawn(settings, demo, false)
+    }
+    fn spawn(settings: HostSettings, demo: bool, read_only: bool) -> Self {
         let (tx, requests) = mpsc::channel::<(u64, HostRequest)>();
         let (results, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut fake = demo.then(DemoHost::default);
             let host = if demo { None } else { Host::new(settings).ok() };
+            #[cfg(target_os = "linux")]
+            let mut session = admin::Session::default();
             while let Ok((id, request)) = requests.recv() {
                 let result = match (&host, &mut fake) {
                     (_, Some(fake)) => fake.handle(request),
+                    (Some(_), None) if read_only && matches!(request, HostRequest::Control(_) | HostRequest::WriteConfig{..}) => Err(Error::Permission),
+                    #[cfg(target_os = "linux")]
+                    (Some(host), None) if host.settings.elevation == Elevation::Pkexec
+                        && !matches!(request, HostRequest::Status { .. }) =>
+                            session.request(host, read_only, request),
                     (Some(host), None) => handle(host, request),
                     (None, None) => Err(Error::Validation(
                         "Profil nemá nastavený přístup k hostiteli (Připojení → Přístup k serveru).".into(),
@@ -900,6 +1011,58 @@ mod tests {
         assert_eq!(shell_quote("a b"), "'a b'");
         assert_eq!(shell_quote("it's; rm -rf /"), "'it'\\''s; rm -rf /'");
         assert_eq!(shell_quote(""), "''");
+    }
+    #[test]
+    fn validation_never_elevates_the_server_or_accepts_library_options() {
+        let root = validation_prefix("0\n").unwrap();
+        assert_eq!(root[0], "/usr/bin/setpriv");
+        assert!(root.contains(&"--reuid=65534") && root.contains(&"--clear-groups"));
+        assert!(validation_prefix("1000").unwrap().is_empty());
+        assert!(validation_prefix("").is_err());
+        for option in [
+            "plugin-dir",
+            "plugin_load",
+            "Loose-PLUGIN_load-add",
+            "early_plugin_load",
+            "loose-enable-wsrep_provider",
+        ] {
+            assert!(
+                render_config(&[(option.into(), "test".into())], "test").is_err(),
+                "{option}"
+            );
+        }
+        assert!(config_entry("loose-max-connections", "300").is_ok());
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn validation_runs_without_elevation_and_reads_the_staged_options() {
+        use std::os::unix::fs::PermissionsExt;
+        let host = Host::new(HostSettings {
+            access: HostAccess::Local,
+            elevation: Elevation::Pkexec,
+            ..Default::default()
+        })
+        .unwrap();
+        let dir = std::env::temp_dir().join(new_profile_id());
+        std::fs::create_dir(&dir).unwrap();
+        let binary = dir.join("check-options");
+        std::fs::write(
+            &binary,
+            r#"#!/bin/sh
+set -eu
+test "$(/usr/bin/id -u)" != 0
+test "$2" = "--help" && test "$3" = "--verbose"
+grep -qx 'max_connections = 150' "${1#--defaults-file=}"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let text = render_config(&[("max_connections".into(), "150".into())], "test").unwrap();
+        let result = host.validate_config(binary.to_str().unwrap(), &text);
+        std::fs::remove_file(binary).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        result.unwrap();
     }
     #[test]
     fn option_file_is_rendered_and_parsed() {

@@ -105,16 +105,12 @@ impl Harbor {
                         &[],
                     );
                 }
-                for proc in snapshot
-                    .processes
-                    .iter()
-                    .filter(|x| x.id != snapshot.source)
-                {
+                for proc in snapshot.processes.iter() {
                     add(
                         format!("#{}  {} · {}", proc.id, proc.user, proc.command),
                         "Spojení",
                         Destination::Process(proc.id),
-                        &[&proc.database, &proc.state, &proc.query],
+                        &[&proc.host, &proc.database, &proc.state, &proc.query],
                     );
                 }
                 for v in self.session.variables.iter().flatten() {

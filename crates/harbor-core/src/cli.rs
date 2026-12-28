@@ -22,27 +22,36 @@ inspect čte pouze manifest. verify ověřuje obsah bez serveru. restore --dry-r
 vybranou databázi i cílový server bez zápisu, i s --replace. Neověřuje práva ani spuštění SQL.
 Obnovujte jen důvěryhodné zálohy. Skutečná obnova s --replace smaže cíl bez možnosti vrácení!
 
-Heslo se nikdy nepředává argumentem. Přednost má --password-file, poté HARBOR_PASSWORD_FILE
-(soubor čitelný jen vlastníkem, chmod 600). Bez souboru se u profilů s uloženým heslem použije
-Secret Service. Chybí-li záznam nebo není ukládání zapnuté, připojení proběhne bez hesla
-(např. přes Unix socket). Chyba úložiště připojení zastaví. Pro časovače použijte soubor
-nebo socket. Výchozí adresář záloh: ~/.local/share/harbor/backups.
+Heslo se nikdy nepředává argumentem. Přednost má --password-file, poté HARBOR_PASSWORD_FILE.
+Bez souboru se u profilů s uloženým heslem použije systémové úložiště. Chybí-li záznam
+nebo není ukládání zapnuté, připojení proběhne bez hesla. Chyba úložiště připojení zastaví.
 Návratový kód: 0 úspěch, 1 chyba, 2 špatné použití.";
+
+#[cfg(windows)]
+pub const PLATFORM_HELP: &str = r"Windows používá Správce pověření. Soubor s heslem musí vlastnit aktuální uživatel,
+přístup smí mít jen on, SYSTEM a správci. Výchozí adresář je %LOCALAPPDATA%\harbor\backups.";
+#[cfg(unix)]
+pub const PLATFORM_HELP: &str = "Secret Service nebo soubor čitelný jen vlastníkem (chmod 600).
+Pro časovače použijte soubor nebo socket. Výchozí adresář je ~/.local/share/harbor/backups.";
 
 /// Runs a command-line subcommand. None when `args` is not one (start the UI instead).
 pub fn run(args: &[String]) -> Option<i32> {
     let command = args.first()?.as_str();
+    #[cfg(target_os = "linux")]
+    if command == "--harbor-local-admin" {
+        return Some(crate::host::admin::serve(&args[1..]));
+    }
     if !["backup", "restore", "verify", "inspect", "backups"].contains(&command) {
         return None;
     }
     let options = match Options::parse(command, &args[1..]) {
         Ok(options) => options,
         Err(Error::Validation(message)) => {
-            eprintln!("{message}\n\n{USAGE}");
+            eprintln!("{message}\n\n{USAGE}\n{PLATFORM_HELP}");
             return Some(2);
         }
         Err(error) => {
-            eprintln!("{error}\n\n{USAGE}");
+            eprintln!("{error}\n\n{USAGE}\n{PLATFORM_HELP}");
             return Some(2);
         }
     };
@@ -59,7 +68,7 @@ pub fn run(args: &[String]) -> Option<i32> {
             0
         }
         Err(Error::Validation(message)) if message.starts_with("Použití:") => {
-            eprintln!("{message}\n\n{USAGE}");
+            eprintln!("{message}\n\n{USAGE}\n{PLATFORM_HELP}");
             2
         }
         Err(error) => {
@@ -221,7 +230,19 @@ impl Options {
 }
 /// Reads a password file; refuses files readable by others or owned by someone else.
 pub fn read_secret_file(path: &Path) -> Result<Secret> {
+    #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|e| Error::File(format!("soubor s heslem {}: {e}", path.display())))?
+    };
+    #[cfg(unix)]
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -233,12 +254,17 @@ pub fn read_secret_file(path: &Path) -> Result<Secret> {
     if !metadata.is_file() {
         return Err(Error::Validation("Heslo musí být v běžném souboru.".into()));
     }
+    #[cfg(windows)]
+    crate::files::check_private(&file)
+        .map_err(|e| Error::File(format!("soubor s heslem {}: {e}", path.display())))?;
+    #[cfg(unix)]
     if metadata.mode() & 0o077 != 0 {
         return Err(Error::Validation(format!(
             "Soubor s heslem {} smí číst jen vlastník (chmod 600).",
             path.display()
         )));
     }
+    #[cfg(unix)]
     if metadata.uid() != unsafe { libc::getuid() } {
         return Err(Error::Validation(format!(
             "Soubor s heslem {} patří jinému uživateli.",
@@ -429,7 +455,7 @@ fn verify(options: &Options) -> Result<String> {
 }
 fn list(options: &Options) -> Result<String> {
     let dir = options.dir();
-    let files = list_backups(&dir);
+    let files = try_list_backups(&dir)?;
     if files.is_empty() {
         return Ok(format!("V {} nejsou žádné zálohy.", dir.display()));
     }
@@ -478,6 +504,7 @@ mod tests {
         assert!(parsed.positional.is_empty());
     }
     #[test]
+    #[cfg(unix)]
     fn password_files_must_be_private() {
         use std::os::unix::fs::PermissionsExt;
         let path = std::env::temp_dir().join(format!("harbor-secret-{}", std::process::id()));

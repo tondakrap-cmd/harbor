@@ -85,6 +85,9 @@ impl Harbor {
                             crate::logo::paint(ui.painter(), rect, p.accent);
                             ui.add_space(10.);
                             ui.label(RichText::new("První připojení").font(p.title(22.)));
+                            #[cfg(windows)]
+                            ui.label("Pro místní i vzdálenou MariaDB použijte TCP s ověřením identity. Výchozí port je 3306.");
+                            #[cfg(unix)]
                             ui.label("Pro místní server můžete použít Unix socket. Pro vzdálený server zvolte TCP s ověřením identity.");
                             ui.add_space(8.);
                             ui.label(emphasis("Nejprve ověřte spojení"));

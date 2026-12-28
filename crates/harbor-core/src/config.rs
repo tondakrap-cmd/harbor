@@ -8,16 +8,20 @@ use std::{
 };
 
 impl Profile {
+    /// A keyring entry belongs to a particular login and transport policy.
+    pub(crate) fn same_login(&self, saved: &Profile) -> bool {
+        self.transport == saved.transport
+            && self.user == saved.user
+            && self.tls == saved.tls
+            && self.ca == saved.ca
+    }
     /// A draft with the same id can still point at a different server. Unknown
     /// fields from other clients are preserved on save, not connection inputs.
     pub fn matches_saved_connection(&self, saved: &Profile) -> bool {
         !self.id.is_empty()
             && self.id == saved.id
             && self.name == saved.name
-            && self.transport == saved.transport
-            && self.user == saved.user
-            && self.tls == saved.tls
-            && self.ca == saved.ca
+            && self.same_login(saved)
             && self.read_only == saved.read_only
             && self.remember_password == saved.remember_password
             && self.host == saved.host
@@ -102,7 +106,20 @@ impl Settings {
                 "Profil s tímto názvem už existuje; zvolte jiný název.".into(),
             ));
         }
-        if profile.id.is_empty() {
+        let previous = profile.id.clone();
+        let changed_login = self
+            .profile(&previous)
+            .is_some_and(|old| old.remember_password && !old.same_login(&profile));
+        if !previous.is_empty() && self.profile(&previous).is_none() {
+            return Err(Error::Validation(
+                "Profil byl mezitím odstraněn. Načtěte profily znovu.".into(),
+            ));
+        }
+        if changed_login && profile.remember_password {
+            // Keep the old credential isolated even if the keyring is locked.
+            self.pending_password_removals.push(previous.clone());
+        }
+        if previous.is_empty() || changed_login {
             profile.id = new_profile_id();
             // Never reuse the id of a password still waiting for removal.
             while self.profile(&profile.id).is_some()
@@ -112,7 +129,7 @@ impl Settings {
             }
         }
         let id = profile.id.clone();
-        match self.profiles.iter_mut().find(|p| p.id == id) {
+        match self.profiles.iter_mut().find(|p| p.id == previous) {
             Some(existing) => {
                 // Forms only know the fields of this version; keep newer unknown ones.
                 for (key, value) in &existing.extra {
@@ -151,6 +168,12 @@ pub struct ConfigStore {
 }
 impl ConfigStore {
     pub fn standard() -> Result<Self> {
+        #[cfg(windows)]
+        let root = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| Error::Config("APPDATA musí obsahovat absolutní cestu.".into()))?;
+        #[cfg(unix)]
         let root = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
@@ -201,23 +224,22 @@ impl ConfigStore {
         lock.lock_exclusive().map_err(config_io)?;
         let mut settings = self.load()?;
         let value = change(&mut settings)?;
-        let path = self.directory.join("settings.json.tmp");
-        let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
+        let path = self
+            .directory
+            .join(format!("settings-{}.tmp", new_profile_id()));
+        let bytes = serde_json::to_vec_pretty(&settings)
+            .map_err(|_| Error::Config("Serializace nastavení selhala.".into()))?;
+        let mut file = crate::create_private_file(&path).map_err(config_io)?;
+        let result = file.write_all(&bytes).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(error) =
+            result.and_then(|_| fs::rename(&path, self.directory.join("settings.json")))
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            let _ = fs::remove_file(&path);
+            return Err(config_io(error));
         }
-        let mut file = options.open(&path).map_err(config_io)?;
-        file.write_all(
-            &serde_json::to_vec_pretty(&settings)
-                .map_err(|_| Error::Config("Serializace nastavení selhala.".into()))?,
-        )
-        .map_err(config_io)?;
-        file.sync_all().map_err(config_io)?;
-        fs::rename(path, self.directory.join("settings.json")).map_err(config_io)?;
-        std::fs::File::open(&self.directory)
+        #[cfg(unix)]
+        fs::File::open(&self.directory)
             .and_then(|f| f.sync_all())
             .map_err(config_io)?;
         Ok((settings, value))

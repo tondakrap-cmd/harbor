@@ -725,7 +725,9 @@ fn diagnostics_pages_and_console_render_in_demo() {
         .unwrap()
         .csv();
     write_private(path.to_str().unwrap(), &csv).unwrap();
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o600

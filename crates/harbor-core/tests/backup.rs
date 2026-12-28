@@ -1,14 +1,16 @@
 //! Backup invariants plus an opt-in recovery drill on a guarded, private socket.
 use harbor_core::*;
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use sqlx::{
     mysql::{MySqlConnectOptions, MySqlSslMode},
     Connection, MySqlConnection,
 };
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::{
     fs,
     io::Write,
-    os::unix::fs::{symlink, DirBuilderExt},
     path::{Path, PathBuf},
 };
 use zip::{write::SimpleFileOptions, ZipWriter};
@@ -17,7 +19,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("harbor-{name}-{}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        create_private_dir(&dir).unwrap();
         Self(dir)
     }
 }
@@ -120,12 +122,14 @@ fn retention_preserves_foreign_files_and_different_database_selections() {
     fixture(&file(1), "shop", |_| ());
     fixture(&file(2), "shop", |m| m.profile = "Prod!".into());
     fixture(&file(3), "crm", |_| ());
+    #[cfg(unix)]
     symlink(file(1), file(4)).unwrap();
     fixture(&file(5), "shop", |_| ());
     fixture(&file(6), "shop", |_| ());
     fs::write(file(7), b"unrelated").unwrap();
     // Historical v1 archives lack a source/coverage pin; readable, never pruned.
     assert!(prune_backups(&dir.0, "Prod", 2).unwrap().is_empty());
+    #[cfg(unix)]
     assert!(file(4).is_symlink());
     assert!([1, 2, 3, 5, 6, 7].into_iter().all(|n| file(n).exists()));
 }
@@ -258,6 +262,7 @@ fn reject_ambiguous_invocations_and_protected_targets() {
     }
 }
 
+#[cfg(unix)]
 async fn isolated() -> (MySqlConnection, MySqlConnectOptions, Profile) {
     let socket = fs::canonicalize(std::env::var("HARBOR_TEST_SOCKET").unwrap()).unwrap();
     assert!(socket.to_str().unwrap().contains("/.test-data/"));
@@ -284,6 +289,7 @@ async fn isolated() -> (MySqlConnection, MySqlConnectOptions, Profile) {
 
 /// Run on a private server started with --autocommit=0. No following DDL
 /// should commit the last INSERT implicitly; check from a fresh connection.
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires a guarded isolated MariaDB instance and HARBOR_TEST_SOCKET"]
 async fn simple_restore_survives_connection_close() {
@@ -341,6 +347,7 @@ async fn simple_restore_survives_connection_close() {
     assert_eq!(ids, [11, 22], "autocommit={autocommit}, {summary}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires a guarded isolated MariaDB instance and HARBOR_TEST_SOCKET"]
 async fn retention_stops_when_a_table_becomes_invisible() {
@@ -450,6 +457,7 @@ async fn retention_stops_when_a_table_becomes_invisible() {
     assert!((2..=6).all(|n| file(n).exists()));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires a guarded isolated MariaDB instance and HARBOR_TEST_SOCKET"]
 async fn encrypted_restore_preflight_never_changes_the_target() {
@@ -618,6 +626,7 @@ async fn encrypted_restore_preflight_never_changes_the_target() {
         .unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires a guarded isolated MariaDB instance and HARBOR_TEST_SOCKET"]
 async fn replace_keeps_target_when_manifest_rows_disagree_with_sql() {
@@ -669,6 +678,7 @@ async fn replace_keeps_target_when_manifest_rows_disagree_with_sql() {
     assert_eq!(kept, 42);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires a guarded isolated MariaDB instance and HARBOR_TEST_SOCKET"]
 async fn retention_stops_after_dropping_a_generated_column() {
@@ -714,4 +724,18 @@ async fn retention_stops_after_dropping_a_generated_column() {
         .execute(&mut admin)
         .await
         .unwrap();
+}
+
+#[test]
+fn archive_list_distinguishes_empty_from_directory_errors() {
+    let dir = TempDir::new("listing");
+    let file = dir.0.join("archiv.ZIP");
+    assert!(try_list_backups(&dir.0).unwrap().is_empty());
+    assert!(try_list_backups(&dir.0.join("new")).unwrap().is_empty());
+    fixture(&file, "shop", |_| ());
+    assert!(try_list_backups(&file).is_err());
+    fs::create_dir(dir.0.join("directory.zip")).unwrap();
+    let files = try_list_backups(&dir.0).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, file);
 }
