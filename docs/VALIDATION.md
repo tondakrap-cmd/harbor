@@ -1,6 +1,6 @@
 # Ověření a balení Harboru
 
-## Harbor 0.8.0 – místní sestavení
+## Harbor 0.8.0
 
 [Původní review](REVIEW-WINDOWS.md) · [MSI a ZIP pro Windows](WINDOWS.md#sestavení-a-kontrola)
 
@@ -22,12 +22,28 @@
   zápisu v režimu jen pro čtení i ukončení po odpojení.
 - Testy pokrývají čtení konfigurace bez ověření, odmítnutí voleb pro načítání
   knihoven, spuštění zkušebního validátoru pod nenulovým UID a zachycení chyby
-  při zrušení ověření. Skutečný dialog polkit a přechod z účtu root při kontrole
-  s místní binárkou MariaDB zbývá ověřit na cílové stanici.
+  při zrušení ověření.
 - Windows PowerShell se simulovanou službou ověřil pomalé zastavení při restartu,
   vypršení limitu i odmítnutí oprávnění. Samostatný proces uklidil kopii MSI po
   skončení simulovaného instalátoru. Skutečný Plánovač úloh vrátil výsledek
   zkušební úlohy, kterou test dohledal podle původního ID a následně odstranil.
+
+### Skutečný pkexec a `ptrace_scope=0`
+
+Jednorázový AlmaLinux 9.9 ve WSL se systemd, polkitem, `pkexec` a MariaDB 10.5.29,
+běžný uživatel ve skupině `wheel`, `kernel.yama.ptrace_scope=0`. Zkušební program
+volal stejný `HostWorker` jako oba klienti.
+
+- Čtení chybějící konfigurace proběhlo bez výzvy. Přerušená výzva i chybné heslo
+  skončily chybou. Po jednom správném hesle prošlo opakované čtení protokolu, zápis
+  konfigurace a restart služby bez další výzvy. Server poté hlásil novou hodnotu.
+- Kontrola přes `setpriv` spustila skutečný `mariadbd` a odmítla neznámou volbu.
+  Dočasné soubory ani pomocný proces po skončení nezůstaly.
+- Cizí proces stejného uživatele získal přes `pidfd_getfd` kopii socketu klienta
+  bez ochrany. U klienta s `PR_SET_DUMPABLE=0` dostal `EPERM`.
+- Uložení, čtení a odstranění hesla v GNOME Keyring funguje i s touto ochranou.
+- Ověřovala se textová výzva `pkttyagent`. Grafický dialog, SELinux v režimu
+  enforcing a KWallet zbývá ověřit na pracovní stanici.
 
 ### Kontrola přihlášení na pracovní stanici AlmaLinuxu
 

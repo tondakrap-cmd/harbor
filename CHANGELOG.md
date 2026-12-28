@@ -1,8 +1,11 @@
 # Změny
 
-## 0.8.0 – místní sestavení
+## 0.8.0
 
 - Linux s místním přístupem přes pkexec používá jedno ověření do odpojení nebo hodiny nečinnosti. Heslo správce se neukládá.
+  Jiný proces stejného uživatele ověřenou relaci nepřevezme ani při `ptrace_scope=0`.
+- Kontrola trvalé konfigurace serverem běží bez práv roota. Volby načítající knihovny,
+  například `plugin_load_add`, Harbor odmítá.
 - Přehled a detail spojení zahrnují vlastní monitor Harboru. Detail rozlišuje ID a adresu klienta, samostatně zobrazuje celkový a filtrovaný počet. Vlastní spojení nelze ukončit.
 - Windows x64 přidává instalátor MSI, místní služby a události, trvalou konfiguraci, denní zálohy v Plánovači úloh a kontrolované předání aktualizace Windows Installeru.
 
