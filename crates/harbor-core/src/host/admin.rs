@@ -29,6 +29,19 @@ fn file_error(error: io::Error) -> Error {
     Error::File(error.to_string())
 }
 
+// Unless Yama forbids it (ptrace_scope=0 is common on RHEL and its rebuilds),
+// another process of this user could trace the client or copy the session
+// socket with pidfd_getfd. The kernel refuses both for a non-dumpable process.
+// The flag stays set until exit. exec resets it, so child processes keep theirs.
+fn protect_process() -> io::Result<()> {
+    let off: libc::c_ulong = 0;
+    // SAFETY: PR_SET_DUMPABLE takes one integer and touches no memory.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, off, off, off, off) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 // None means only that the file requires elevated permissions. A missing
 // file is a normal, empty configuration and must not trigger authentication.
 fn local_config(host: &Host) -> Result<Option<HarborConfig>> {
@@ -119,6 +132,12 @@ impl Session {
             self.0 = None;
         }
         if self.0.is_none() {
+            // Before the socket exists. Without the protection, do not elevate.
+            protect_process().map_err(|e| {
+                Error::Unsupported(format!(
+                    "Relaci pkexec nelze ochránit před jinými procesy ({e})."
+                ))
+            })?;
             let (client, peer) = UnixStream::pair().map_err(file_error)?;
             let input = peer.try_clone().map_err(file_error)?;
             let mut child = command
@@ -339,6 +358,27 @@ mod tests {
             .output()
             .unwrap();
         assert!(!probe.status.success(), "reopened the request channel");
+        // Allow any tracer, as ptrace_scope=0 does. The kernel must still
+        // refuse to copy the socket. Root may always do so.
+        // SAFETY: the child only makes async-signal-safe system calls.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_GET_DUMPABLE), 0);
+            if libc::geteuid() != 0 {
+                libc::prctl(libc::PR_SET_PTRACER, libc::PR_SET_PTRACER_ANY);
+                let target = libc::getpid();
+                let child = libc::fork();
+                if child == 0 {
+                    let pidfd = libc::syscall(libc::SYS_pidfd_open, target, 0);
+                    let copy = libc::syscall(libc::SYS_pidfd_getfd, pidfd, fd, 0);
+                    let refused =
+                        pidfd >= 0 && copy < 0 && *libc::__errno_location() == libc::EPERM;
+                    libc::_exit(if refused { 0 } else { 1 });
+                }
+                let mut status = -1;
+                assert_eq!(libc::waitpid(child, &mut status, 0), child);
+                assert_eq!(status, 0, "copied the request channel");
+            }
+        }
         assert_eq!(send(&mut session, IDLE), pid);
         assert_ne!(send(&mut session, Duration::ZERO), pid);
     }

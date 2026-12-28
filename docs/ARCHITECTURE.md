@@ -126,7 +126,10 @@ a [přehled TUI](../crates/harbor-tui/src/ui/cockpit.rs). Každý klient má vla
   s pevnou službou, režimem zápisu a adresářem. Klient vytvoří propojenou dvojici
   [bezejmenných unixových socketů](https://doc.rust-lang.org/std/os/unix/net/struct.UnixStream.html#method.pair).
   Jeden konec předá pomocníkovi na standardním vstupu a výstupu. Pomocník odmítne
-  běžné roury a přijímá pouze typované požadavky. Klient čte diagnostiku odděleně
+  běžné roury a přijímá pouze typované požadavky. Před otevřením relace klient vypne
+  příznak [`PR_SET_DUMPABLE`](https://man7.org/linux/man-pages/man2/pr_set_dumpable.2const.html).
+  Jiný proces stejného uživatele pak nemůže socket převzít ani při `ptrace_scope=0`.
+  Když to nejde, relace se neotevře. Klient čte diagnostiku odděleně
   a zobrazí nejvýše 300 znaků z prvního neprázdného řádku.
   Konec vstupu nebo hodina bez správcovského požadavku proces ukončí.
   Po výpadku komunikace se nedokončené zápisy automaticky neopakují.
